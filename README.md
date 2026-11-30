@@ -65,7 +65,8 @@ config here and is added to `ALLOWED_ORIGINS` and `ALLOWED_REPOS`.
 | `GATEWAY_SECRET` | gateway | | 32+ characters; the proxy injects it as `X-Gateway-Secret`, and the identity headers are ignored without it |
 | `EDITOR_GROUP` | gateway* | | the group `Remote-Groups` must contain (`*` optional when `TRUST_REMOTE_ROLES` is on) |
 | `TRUST_REMOTE_ROLES` | | `false` | admit the editor by the gateway's `Remote-Roles` (see "Gateway mode") |
-| `EDITOR_ROLE` | | `user` | the role `Remote-Roles` must contain when `TRUST_REMOTE_ROLES` is on, matched exactly |
+| `EDITOR_ROLE` | | `user` | the role `Remote-Roles` must contain when `TRUST_REMOTE_ROLES` is on, matched exactly; not used with `REPO_ROLES` |
+| `REPO_ROLES` | | | comma-separated `owner/name=role` entries giving each site its own editing role (see "Editors for each site"); needs `TRUST_REMOTE_ROLES=true`, and every repository must be in `ALLOWED_REPOS` |
 | `OIDC_ISSUER` | oidc | | issuer base, e.g. `https://sso.example.org` (endpoints via discovery) |
 | `OIDC_CLIENT_ID` | oidc | | OIDC client id registered with the provider |
 | `OIDC_CLIENT_SECRET` | oidc | | OIDC client secret (confidential client) |
@@ -123,6 +124,38 @@ that role on the gateway before the broker starts requiring it.
 
 With `TRUST_REMOTE_ROLES` off, which is the default, the broker ignores
 `Remote-Roles` and `EDITOR_ROLE` and admits only members of `EDITOR_GROUP`.
+
+### Editors for each site
+
+Without `REPO_ROLES`, an editor admitted by `EDITOR_ROLE` can commit to every
+repository in `ALLOWED_REPOS`. When one broker serves sites run by different
+people, set `REPO_ROLES` so that each site has its own editing role:
+
+```
+REPO_ROLES=your-org/handbook-site=handbook,your-org/regional-site=regional
+```
+
+Each entry names a repository and the gateway role whose holders may commit
+to it. A role may be listed against several repositories, and a repository
+against several roles. The broker refuses to start if an entry is not in the
+form `owner/name=role`, if the role is not a role name, if the repository is
+not in `ALLOWED_REPOS`, if `TRUST_REMOTE_ROLES` is off, or if `EDITOR_ROLE` is
+set as well.
+
+With `REPO_ROLES` set, the broker admits an editor whose `Remote-Roles` holds
+at least one mapped role, and the session token lists exactly the
+repositories those roles allow. The proxy refuses any other repository, and
+refuses `/user/*`, which cannot be tied to one repository. A request without
+`Remote-Roles` is refused, because a group cannot say which sites a person
+edits. A session token issued before `REPO_ROLES` was set carries no list, so
+the proxy refuses it and the CMS asks the editor to sign in again. Removing
+a repository from `REPO_ROLES` stops issued tokens reaching it straight away,
+not at their expiry.
+
+Declare the roles on the gateway's CMS app, and give each editor the role
+for their site before the broker starts requiring it. The guard on `/auth`
+should require the CMS app's `user` role, which the gateway grants to anyone
+holding any of the app's roles.
 
 ## Wiring a CMS site to it
 

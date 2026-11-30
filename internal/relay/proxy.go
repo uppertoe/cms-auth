@@ -38,7 +38,7 @@ func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
 
 	// Path after the /api prefix, e.g. /repos/owner/name/git/commits.
 	upstreamPath := strings.TrimPrefix(r.URL.Path, "/api")
-	if !s.pathAllowed(upstreamPath) {
+	if !s.pathAllowed(upstreamPath, editor) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -195,11 +195,24 @@ func (s *Server) editorFromRequest(r *http.Request) (Editor, error) {
 
 // pathAllowed restricts the proxy to the repos we serve plus the few global
 // read endpoints the CMS needs to bootstrap. Everything else is denied so the
-// injected App token can't be driven beyond the CMS's own surface.
-func (s *Server) pathAllowed(p string) bool {
+// injected App token can't be driven beyond the CMS's own surface. GraphQL is
+// not forwarded at all, since a query names its repository in the body.
+//
+// A path with a "." or ".." segment is refused, so that the repository read
+// here is the one GitHub resolves. An editor whose session lists
+// repositories (REPO_ROLES) reaches only those, and only while REPO_ROLES
+// still maps one of them; /user/* is refused for such an editor, because it
+// cannot be tied to one repository.
+func (s *Server) pathAllowed(p string, e Editor) bool {
+	if hasDotSegment(p) {
+		return false
+	}
+	scoped := len(e.Repos) > 0 || len(s.cfg.RepoRoles) > 0
 	switch {
-	case p == "/user" || p == "/rate_limit" || strings.HasPrefix(p, "/user/"):
+	case p == "/user" || p == "/rate_limit":
 		return true
+	case strings.HasPrefix(p, "/user/"):
+		return !scoped
 	case strings.HasPrefix(p, "/repos/"):
 		rest := strings.TrimPrefix(p, "/repos/")
 		parts := strings.SplitN(rest, "/", 3)
@@ -207,10 +220,40 @@ func (s *Server) pathAllowed(p string) bool {
 			return false
 		}
 		repo := parts[0] + "/" + parts[1]
-		return containsStr(s.cfg.AllowedRepos, repo)
+		if !containsStr(s.cfg.AllowedRepos, repo) {
+			return false
+		}
+		if !scoped {
+			return true
+		}
+		return containsStr(e.Repos, repo) && s.repoMapped(repo)
 	default:
 		return false
 	}
+}
+
+// repoMapped reports whether REPO_ROLES still names the repository for some
+// role, so that removing a site from the map takes effect on tokens already
+// issued. Without REPO_ROLES, a scoped token keeps its own list.
+func (s *Server) repoMapped(repo string) bool {
+	if len(s.cfg.RepoRoles) == 0 {
+		return true
+	}
+	for _, repos := range s.cfg.RepoRoles {
+		if containsStr(repos, repo) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // outboundBody returns the body to forward. On commit-bearing endpoints it
