@@ -32,14 +32,14 @@ func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
 
 	editor, err := s.editorFromRequest(r)
 	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		apiError(w, "Bad credentials", http.StatusUnauthorized)
 		return
 	}
 
 	// Path after the /api prefix, e.g. /repos/owner/name/git/commits.
 	upstreamPath := strings.TrimPrefix(r.URL.Path, "/api")
 	if !s.pathAllowed(upstreamPath, editor) {
-		http.Error(w, "forbidden", http.StatusForbidden)
+		apiError(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
@@ -56,7 +56,7 @@ func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
 	token, err := s.ghTokens.get(r.Context())
 	if err != nil {
 		s.log.Error("installation token mint failed", "err", err)
-		http.Error(w, "bad gateway", http.StatusBadGateway)
+		apiError(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 
@@ -64,7 +64,7 @@ func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
 	// endpoints, stream everything else unbuffered.
 	body, contentLen, err := s.outboundBody(r, upstreamPath, editor)
 	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		apiError(w, "bad request", http.StatusBadRequest)
 		return
 	}
 
@@ -74,7 +74,7 @@ func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, body)
 	if err != nil {
-		http.Error(w, "bad gateway", http.StatusBadGateway)
+		apiError(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	copyProxyHeaders(outReq.Header, r.Header)
@@ -90,7 +90,7 @@ func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.apiClient.Do(outReq)
 	if err != nil {
-		http.Error(w, "bad gateway", http.StatusBadGateway)
+		apiError(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -358,3 +358,20 @@ var (
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+// apiError answers an /api request that the broker refuses itself, with the
+// body GitHub's API gives for the same status: a JSON object whose message
+// says what went wrong. Decap's GitHub backend parses every API reply as
+// JSON, including errors, so a plain-text body showed the editor a parse
+// error, where a refused session should send them back to the sign-in
+// button. The CORS headers set earlier stay on the reply.
+func apiError(w http.ResponseWriter, message string, code int) {
+	h := w.Header()
+	h.Del("Content-Length")
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(struct {
+		Message string `json:"message"`
+	}{message})
+}
