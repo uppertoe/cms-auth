@@ -19,6 +19,11 @@ type Editor struct {
 	Email string `json:"email"`
 	Name  string `json:"name"`
 	Exp   int64  `json:"exp"` // unix seconds
+
+	// Repos lists the repositories this editor may commit to, when the
+	// broker runs with REPO_ROLES. Empty means every ALLOWED_REPOS entry,
+	// which only a broker without REPO_ROLES accepts.
+	Repos []string `json:"repos,omitempty"`
 }
 
 // The session token is `base64url(payloadJSON).base64url(hmac)`. It is what the
@@ -61,6 +66,12 @@ func (s *Server) parseSession(tok string) (Editor, error) {
 	}
 	if e.Email == "" {
 		return e, fmt.Errorf("session missing email")
+	}
+	// A token minted without a repository list, by this broker before
+	// REPO_ROLES was set, would otherwise reach every repository. Refuse it,
+	// so the CMS signs the editor in again and receives a scoped token.
+	if len(s.cfg.RepoRoles) > 0 && len(e.Repos) == 0 {
+		return e, fmt.Errorf("session has no repository scope")
 	}
 	return e, nil
 }

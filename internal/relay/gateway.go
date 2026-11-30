@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -21,6 +22,12 @@ import (
 // admits the editor, and a Remote-Roles list without it is refused outright. Only when Remote-Roles is
 // absent does the broker fall back to EDITOR_GROUP in Remote-Groups. With the
 // setting off, Remote-Roles is ignored entirely.
+//
+// With REPO_ROLES set as well, each site has its own editing role. The
+// editor is admitted by holding at least one mapped role, the session token
+// lists exactly the repositories those roles allow, and the proxy refuses
+// every other repository. A request without Remote-Roles is refused, because
+// a group cannot say which sites a person edits.
 
 const (
 	gatewaySecretHeader = "X-Gateway-Secret"
@@ -62,10 +69,41 @@ func (s *Server) gatewayEditor(r *http.Request) (Editor, string) {
 	if !gatewayEmailPattern.MatchString(email) {
 		return Editor{}, "Remote-Email is not a plain address"
 	}
+	if len(s.cfg.RepoRoles) > 0 {
+		repos, reason := s.gatewayEditorRepos(r)
+		if reason != "" {
+			return Editor{}, reason
+		}
+		return Editor{Sub: email, Email: email, Name: nameFromEmail(email), Repos: repos}, ""
+	}
 	if reason := s.gatewayEditorRight(r); reason != "" {
 		return Editor{}, reason
 	}
 	return Editor{Sub: email, Email: email, Name: nameFromEmail(email)}, ""
+}
+
+// gatewayEditorRepos returns the repositories the editor's roles allow under
+// REPO_ROLES, sorted and without repeats, or a reason for refusing.
+func (s *Server) gatewayEditorRepos(r *http.Request) ([]string, string) {
+	values := r.Header.Values(gatewayRolesHeader)
+	if len(values) == 0 {
+		return nil, "no Remote-Roles; REPO_ROLES admits by role only"
+	}
+	seen := map[string]bool{}
+	var repos []string
+	for _, role := range splitHeaderList(strings.Join(values, ",")) {
+		for _, repo := range s.cfg.RepoRoles[role] {
+			if !seen[repo] {
+				seen[repo] = true
+				repos = append(repos, repo)
+			}
+		}
+	}
+	if len(repos) == 0 {
+		return nil, "Remote-Roles holds no role named in REPO_ROLES"
+	}
+	sort.Strings(repos)
+	return repos, ""
 }
 
 // gatewayEditorRight checks that the gateway says this person may edit, by

@@ -59,6 +59,14 @@ type Config struct {
 	TrustRemoteRoles bool
 	EditorRole       string
 
+	// RepoRoles, when set, gives each site its own editors: it maps each
+	// gateway role to the repositories its holders may commit to. An editor
+	// is admitted by holding at least one mapped role, and the session token
+	// carries exactly the repositories those roles allow. It requires
+	// gateway mode with TrustRemoteRoles, and it replaces EditorRole and the
+	// EditorGroup fallback. Empty keeps the single-role behaviour.
+	RepoRoles map[string][]string
+
 	// --- OIDC (this broker is a confidential client of the provider) ---
 	OIDCIssuer       string // e.g. https://sso.example.org (discovery base)
 	OIDCClientID     string
@@ -124,6 +132,7 @@ func Load() (*Config, error) {
 		APIRoot:          strings.TrimRight(envOr("GITHUB_API_ROOT", "https://api.github.com"), "/"),
 	}
 
+	var err error
 	var missing []string
 	req := func(name, val string) {
 		if val == "" {
@@ -156,6 +165,18 @@ func Load() (*Config, error) {
 	}
 	if len(c.AllowedRepos) == 0 {
 		missing = append(missing, "ALLOWED_REPOS")
+	}
+	if v := strings.TrimSpace(os.Getenv("REPO_ROLES")); v != "" {
+		if c.AuthMode != "gateway" || !c.TrustRemoteRoles {
+			return nil, fmt.Errorf("REPO_ROLES needs AUTH_MODE=gateway and TRUST_REMOTE_ROLES=true")
+		}
+		if os.Getenv("EDITOR_ROLE") != "" {
+			return nil, fmt.Errorf("set REPO_ROLES or EDITOR_ROLE, not both: REPO_ROLES names each site's editing role")
+		}
+		c.RepoRoles, err = parseRepoRoles(v, c.AllowedRepos)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if v := os.Getenv("GITHUB_APP_ID"); v == "" {
@@ -277,6 +298,49 @@ func parseRSAKey(pemBytes []byte) (*rsa.PrivateKey, error) {
 		return nil, fmt.Errorf("key is not RSA")
 	}
 	return rsaKey, nil
+}
+
+// parseRepoRoles reads REPO_ROLES, a comma-separated list of
+// owner/name=role entries, into a map from role to repositories. A role may
+// be listed against several repositories, and a repository against several
+// roles. Every repository must also be in ALLOWED_REPOS, so the map can
+// only narrow what the installation token reaches.
+func parseRepoRoles(v string, allowed []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	for _, entry := range splitClean(v) {
+		repo, role, ok := strings.Cut(entry, "=")
+		repo, role = strings.TrimSpace(repo), strings.TrimSpace(role)
+		if !ok || repo == "" || role == "" {
+			return nil, fmt.Errorf("REPO_ROLES entry %q must be owner/name=role", entry)
+		}
+		if strings.Count(repo, "/") != 1 || strings.HasPrefix(repo, "/") || strings.HasSuffix(repo, "/") {
+			return nil, fmt.Errorf("REPO_ROLES entry %q: %q must be owner/name", entry, repo)
+		}
+		if !roleNamePattern.MatchString(role) {
+			return nil, fmt.Errorf("REPO_ROLES entry %q: %q must be a role name (lower-case letters, digits, - and _)", entry, role)
+		}
+		found := false
+		for _, a := range allowed {
+			if a == repo {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("REPO_ROLES entry %q: %s is not in ALLOWED_REPOS", entry, repo)
+		}
+		dup := false
+		for _, r := range out[role] {
+			if r == repo {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out[role] = append(out[role], repo)
+		}
+	}
+	return out, nil
 }
 
 func envOr(k, def string) string {

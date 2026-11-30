@@ -155,3 +155,81 @@ func TestLoad_RejectsUnknownMode(t *testing.T) {
 		t.Error("expected error for an unknown AUTH_MODE")
 	}
 }
+
+func setRepoRolesEnv(t *testing.T) {
+	t.Helper()
+	setGatewayEnv(t)
+	t.Setenv("TRUST_REMOTE_ROLES", "true")
+	t.Setenv("ALLOWED_REPOS", "owner/handbook,owner/regional")
+	t.Setenv("EDITOR_ROLE", "")
+}
+
+func TestLoad_RepoRoles(t *testing.T) {
+	setRepoRolesEnv(t)
+	t.Setenv("REPO_ROLES", " owner/handbook=handbook, owner/regional=regional,owner/handbook=editor,owner/regional=editor,owner/handbook=handbook ")
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := map[string][]string{
+		"handbook": {"owner/handbook"},
+		"regional": {"owner/regional"},
+		"editor":   {"owner/handbook", "owner/regional"},
+	}
+	if len(c.RepoRoles) != len(want) {
+		t.Fatalf("RepoRoles = %v", c.RepoRoles)
+	}
+	for role, repos := range want {
+		got := c.RepoRoles[role]
+		if len(got) != len(repos) {
+			t.Fatalf("%s: %v, want %v", role, got, repos)
+		}
+		for i := range repos {
+			if got[i] != repos[i] {
+				t.Errorf("%s: %v, want %v", role, got, repos)
+			}
+		}
+	}
+}
+
+func TestLoad_RepoRolesUnsetKeepsSingleRole(t *testing.T) {
+	setGatewayEnv(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.RepoRoles != nil {
+		t.Errorf("RepoRoles = %v, want nil", c.RepoRoles)
+	}
+}
+
+func TestLoad_RepoRolesRefused(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+	}{
+		{"not in ALLOWED_REPOS", map[string]string{"REPO_ROLES": "owner/other=handbook"}},
+		{"no role", map[string]string{"REPO_ROLES": "owner/handbook="}},
+		{"no repo", map[string]string{"REPO_ROLES": "=handbook"}},
+		{"no equals", map[string]string{"REPO_ROLES": "owner/handbook"}},
+		{"not owner/name", map[string]string{"REPO_ROLES": "handbook=handbook"}},
+		{"too many slashes", map[string]string{"REPO_ROLES": "owner/handbook/x=handbook"}},
+		{"role with capitals", map[string]string{"REPO_ROLES": "owner/handbook=Handbook"}},
+		{"role with a space", map[string]string{"REPO_ROLES": "owner/handbook=hand book"}},
+		{"wildcard role", map[string]string{"REPO_ROLES": "owner/handbook=*"}},
+		{"with EDITOR_ROLE", map[string]string{"REPO_ROLES": "owner/handbook=handbook", "EDITOR_ROLE": "editor"}},
+		{"roles not trusted", map[string]string{"REPO_ROLES": "owner/handbook=handbook", "TRUST_REMOTE_ROLES": "false"}},
+		{"oidc mode", map[string]string{"REPO_ROLES": "owner/handbook=handbook", "AUTH_MODE": "oidc", "OIDC_ISSUER": "https://sso.example.org", "OIDC_CLIENT_ID": "x", "OIDC_CLIENT_SECRET": "y"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setRepoRolesEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			if c, err := Load(); err == nil {
+				t.Errorf("accepted: RepoRoles = %v", c.RepoRoles)
+			}
+		})
+	}
+}
