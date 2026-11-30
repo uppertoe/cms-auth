@@ -103,6 +103,34 @@ func TestProxyUnauthorizedWithoutSession(t *testing.T) {
 	}
 }
 
+// Decap's GitHub backend parses every API reply as JSON, so a refused or
+// expired session must answer with GitHub's error shape, not plain text;
+// otherwise the editor sees a parse error instead of the sign-in button.
+func TestProxyErrorsAreJSON(t *testing.T) {
+	gh := stubGitHub(t, nil, new(int))
+	defer gh.Close()
+	s := proxyServer(t, gh)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/user", nil)
+	req.Header.Set("Origin", "https://handbook.example.org")
+	req.Header.Set("Authorization", "token not-a-session")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want JSON", ct)
+	}
+	var body struct{ Message string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Message != "Bad credentials" {
+		t.Fatalf("body = %q (err %v), want GitHub's Bad credentials message", rec.Body.String(), err)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://handbook.example.org" {
+		t.Fatalf("Access-Control-Allow-Origin = %q; the browser must be able to read the error", got)
+	}
+}
+
 func TestProxyCORSPreflight(t *testing.T) {
 	gh := stubGitHub(t, nil, new(int))
 	defer gh.Close()
