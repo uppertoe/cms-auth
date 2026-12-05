@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"crypto"
 	crand "crypto/rand"
 	"crypto/rsa"
@@ -59,15 +60,15 @@ func stubGitHub(t *testing.T, gotCommit *capturedCommit, mintCount *int) *httpte
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"login": "bot"})
 	})
-	mux.HandleFunc("/repos/anaes-data-lab/rch-handbooks-hugo", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/repos/example-org/handbook-site", func(w http.ResponseWriter, r *http.Request) {
 		// An installation-token repo response OMITS the per-user permissions block.
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"full_name":      "anaes-data-lab/rch-handbooks-hugo",
-			"owner":          map[string]string{"login": "anaes-data-lab"},
+			"full_name":      "example-org/handbook-site",
+			"owner":          map[string]string{"login": "example-org"},
 			"default_branch": "main",
 		})
 	})
-	mux.HandleFunc("/repos/anaes-data-lab/rch-handbooks-hugo/git/commits", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/repos/example-org/handbook-site/git/commits", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer ghs_installation" {
 			t.Errorf("commit not carrying installation token")
 		}
@@ -136,7 +137,7 @@ func TestProxyCORSPreflight(t *testing.T) {
 	defer gh.Close()
 	s := proxyServer(t, gh)
 
-	req := httptest.NewRequest(http.MethodOptions, "/api/repos/anaes-data-lab/rch-handbooks-hugo/contents/x.md", nil)
+	req := httptest.NewRequest(http.MethodOptions, "/api/repos/example-org/handbook-site/contents/x.md", nil)
 	req.Header.Set("Origin", "https://handbook.example.org")
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -164,7 +165,7 @@ func TestProxyRejectsDisallowedRepo(t *testing.T) {
 	}
 }
 
-// /user is SYNTHESIZED from the Authelia editor (an installation token can't
+// /user is SYNTHESIZED from the signed-in editor (an installation token can't
 // answer /user), and it must match the identity we stamp as commit author.
 func TestProxyUserSynthesizedFromEditor(t *testing.T) {
 	gh := stubGitHub(t, nil, new(int))
@@ -195,7 +196,7 @@ func TestProxyRepoRootInjectsPushPermission(t *testing.T) {
 	defer gh.Close()
 	s := proxyServer(t, gh)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/repos/anaes-data-lab/rch-handbooks-hugo", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/repos/example-org/handbook-site", nil)
 	req.Header.Set("Authorization", "token "+session(t, s, "jane@example.org", "Jane"))
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -215,7 +216,7 @@ func TestProxyRepoRootInjectsPushPermission(t *testing.T) {
 	if !repo.Permissions["push"] {
 		t.Errorf("permissions.push not injected: %+v", repo.Permissions)
 	}
-	if repo.Owner.Login != "anaes-data-lab" {
+	if repo.Owner.Login != "example-org" {
 		t.Errorf("owner not preserved through injection: %q", repo.Owner.Login)
 	}
 }
@@ -230,7 +231,7 @@ func TestProxyStampsEditorAsAuthor(t *testing.T) {
 
 	commitBody := `{"message":"Edit page","tree":"treesha","parents":["p1"]}`
 	req := httptest.NewRequest(http.MethodPost,
-		"/api/repos/anaes-data-lab/rch-handbooks-hugo/git/commits", strings.NewReader(commitBody))
+		"/api/repos/example-org/handbook-site/git/commits", strings.NewReader(commitBody))
 	req.Header.Set("Authorization", "token "+session(t, s, "jane@example.org", "Jane Doe"))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -242,7 +243,7 @@ func TestProxyStampsEditorAsAuthor(t *testing.T) {
 	if got.Author["email"] != "jane@example.org" || got.Author["name"] != "Jane Doe" {
 		t.Errorf("author = %+v, want the editor", got.Author)
 	}
-	if got.Committer["email"] != "bot@example.org" || got.Committer["name"] != "RCH Handbook Bot" {
+	if got.Committer["email"] != "bot@example.org" || got.Committer["name"] != "Example CMS Bot" {
 		t.Errorf("committer = %+v, want the bot", got.Committer)
 	}
 	if got.Message != "Edit page" {
@@ -259,7 +260,7 @@ func TestInstallationTokenCached(t *testing.T) {
 	tok := "token " + session(t, s, "jane@example.org", "Jane")
 	for i := 0; i < 3; i++ {
 		// a genuinely proxied endpoint (/user is synthesized, mints no token)
-		req := httptest.NewRequest(http.MethodGet, "/api/repos/anaes-data-lab/rch-handbooks-hugo", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/repos/example-org/handbook-site", nil)
 		req.Header.Set("Authorization", tok)
 		s.Handler().ServeHTTP(httptest.NewRecorder(), req)
 	}
@@ -282,5 +283,188 @@ func TestAppJWTSignsAndVerifies(t *testing.T) {
 	}
 	if err := verifyRS256(key, parts[0]+"."+parts[1], parts[2]); err != nil {
 		t.Fatalf("signature does not verify: %v", err)
+	}
+}
+
+// scopedGitHub mints a distinct token for each repository named in the mint
+// request, records every mint's body, and answers any other request with 200
+// while recording the path and the token it carried.
+type scopedGitHub struct {
+	*httptest.Server
+	mints     []map[string]any
+	forwarded []string // "METHOD path token"
+}
+
+func newScopedGitHub(t *testing.T) *scopedGitHub {
+	t.Helper()
+	g := &scopedGitHub{}
+	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/installations/456/access_tokens" {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			g.mints = append(g.mints, body)
+			repos, _ := body["repositories"].([]any)
+			name := "none"
+			if len(repos) == 1 {
+				name, _ = repos[0].(string)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      "ghs_" + name,
+				"expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
+			})
+			return
+		}
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		g.forwarded = append(g.forwarded, r.Method+" "+r.URL.Path+" "+tok)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	return g
+}
+
+func scopedServer(t *testing.T, g *scopedGitHub) (*Server, string) {
+	t.Helper()
+	cfg := testConfig(t)
+	cfg.APIRoot = g.URL
+	cfg.AllowedRepos = []string{"example-org/handbook-site", "example-org/regional-site"}
+	s := newServer(cfg)
+	return s, "token " + session(t, s, "jane@example.org", "Jane")
+}
+
+func send(s *Server, tok, method, path string) int {
+	req := httptest.NewRequest(method, "/api"+path, strings.NewReader(`{}`))
+	req.Header.Set("Authorization", tok)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	return rec.Code
+}
+
+// Every call Decap's GitHub backend makes in simple publish mode (read from
+// decap-cms@3.14.1's packages/decap-cms-backend-github/src/API.ts) is
+// forwarded.
+func TestProxyForwardsDecapCalls(t *testing.T) {
+	g := newScopedGitHub(t)
+	defer g.Close()
+	s, tok := scopedServer(t, g)
+	const repo = "/repos/example-org/handbook-site"
+	for _, c := range []struct{ method, path string }{
+		{http.MethodGet, repo},                                         // hasWriteAccess
+		{http.MethodGet, repo + "/branches/main"},                      // getDefaultBranch
+		{http.MethodGet, repo + "/git/trees/main:content%2Fdocs"},      // listFiles, getFileSha
+		{http.MethodGet, repo + "/git/trees/main:"},                    // a file at the root
+		{http.MethodGet, repo + "/git/blobs/abc123"},                   // readFile
+		{http.MethodGet, repo + "/commits?path=content/a.md&sha=main"}, // readFileMetadata
+		{http.MethodPost, repo + "/git/blobs"},                         // uploadBlob
+		{http.MethodPost, repo + "/git/trees"},                         // createTree
+		{http.MethodPost, repo + "/git/commits"},                       // createCommit
+		{http.MethodPatch, repo + "/git/refs/heads/main"},              // patchBranch
+	} {
+		if code := send(s, tok, c.method, c.path); code != http.StatusOK {
+			t.Errorf("%s %s: status = %d, want forwarded (200)", c.method, c.path, code)
+		}
+	}
+	if len(g.forwarded) != 10 {
+		t.Errorf("forwarded %d requests, want 10: %v", len(g.forwarded), g.forwarded)
+	}
+}
+
+// Calls Decap does not make in simple publish mode are refused before they
+// reach GitHub, even within an allowed repository.
+func TestProxyRefusesOtherGitHubCalls(t *testing.T) {
+	g := newScopedGitHub(t)
+	defer g.Close()
+	s, tok := scopedServer(t, g)
+	const repo = "/repos/example-org/handbook-site"
+	for _, c := range []struct{ method, path string }{
+		{http.MethodPatch, repo},          // repository settings
+		{http.MethodDelete, repo},         // delete the repository
+		{http.MethodGet, repo + "/hooks"}, // webhooks
+		{http.MethodPost, repo + "/hooks"},
+		{http.MethodGet, repo + "/collaborators"}, // people
+		{http.MethodPut, repo + "/collaborators/someone"},
+		{http.MethodGet, repo + "/releases"},
+		{http.MethodGet, repo + "/keys"}, // deploy keys
+		{http.MethodGet, repo + "/actions/secrets"},
+		{http.MethodPost, repo + "/forks"}, // open authoring
+		{http.MethodPost, repo + "/merge-upstream"},
+		{http.MethodGet, repo + "/pulls"}, // editorial workflow
+		{http.MethodPost, repo + "/pulls"},
+		{http.MethodPut, repo + "/issues/1/labels"},
+		{http.MethodGet, repo + "/compare/a...b"},
+		{http.MethodGet, repo + "/git/refs/meta/_decap_cms"},
+		{http.MethodPost, repo + "/git/refs"}, // new branches or tags
+		{http.MethodDelete, repo + "/git/refs/heads/main"},
+		{http.MethodPatch, repo + "/git/refs/tags/v1"},
+		{http.MethodGet, repo + "/contents/README.md"}, // the Contents API
+		{http.MethodPut, repo + "/contents/README.md"},
+		{http.MethodDelete, repo + "/contents/README.md"},
+		{http.MethodGet, repo + "/commits/abc/status"},
+		{http.MethodPut, repo + "/git/commits"}, // right path, wrong method
+		{http.MethodDelete, repo + "/git/blobs/abc"},
+		{http.MethodGet, "/rate_limit"},
+		{http.MethodGet, "/user/repos"},
+		{http.MethodPost, "/user"},
+		{http.MethodGet, "/repos/example-org"},
+		{http.MethodPost, "/graphql"},
+	} {
+		if code := send(s, tok, c.method, c.path); code != http.StatusForbidden {
+			t.Errorf("%s %s: status = %d, want 403", c.method, c.path, code)
+		}
+	}
+	if len(g.forwarded) != 0 || len(g.mints) != 0 {
+		t.Errorf("GitHub was contacted: forwarded %v, mints %d", g.forwarded, len(g.mints))
+	}
+}
+
+// Each repository gets its own installation token, scoped to that
+// repository alone and cached separately; a request carries the token of
+// the repository in its path.
+func TestInstallationTokenPerRepository(t *testing.T) {
+	g := newScopedGitHub(t)
+	defer g.Close()
+	s, tok := scopedServer(t, g)
+	for i := 0; i < 2; i++ {
+		for _, repo := range []string{"handbook-site", "regional-site"} {
+			if code := send(s, tok, http.MethodGet, "/repos/example-org/"+repo+"/branches/main"); code != http.StatusOK {
+				t.Fatalf("%s: status = %d", repo, code)
+			}
+		}
+	}
+	if len(g.mints) != 2 {
+		t.Fatalf("minted %d tokens, want one per repository: %v", len(g.mints), g.mints)
+	}
+	for i, want := range []string{"handbook-site", "regional-site"} {
+		repos, _ := g.mints[i]["repositories"].([]any)
+		if len(repos) != 1 || repos[0] != want {
+			t.Errorf("mint %d repositories = %v, want [%s]", i, g.mints[i]["repositories"], want)
+		}
+		perms, _ := g.mints[i]["permissions"].(map[string]any)
+		if len(perms) != 1 || perms["contents"] != "write" {
+			t.Errorf("mint %d permissions = %v, want contents:write only", i, perms)
+		}
+	}
+	for _, f := range g.forwarded {
+		parts := strings.Fields(f) // METHOD path token
+		repo := strings.Split(parts[1], "/")[3]
+		if parts[2] != "ghs_"+repo {
+			t.Errorf("%s carried %s, want the token for %s", parts[1], parts[2], repo)
+		}
+	}
+}
+
+func TestMinterRefusesUnlistedRepository(t *testing.T) {
+	g := newScopedGitHub(t)
+	defer g.Close()
+	m := newInstallationTokenMinter(reqConfig{
+		AppID: 1, InstallationID: 456, Key: appKey(t), APIRoot: g.URL,
+		Repos: []string{"example-org/handbook-site"},
+	}, http.DefaultClient)
+	for _, repo := range []string{"example-org/other-site", "other-org/handbook-site", "", "handbook-site"} {
+		if _, err := m.get(context.Background(), repo); err == nil {
+			t.Errorf("minted a token for %q", repo)
+		}
+	}
+	if len(g.mints) != 0 {
+		t.Errorf("GitHub was asked to mint %d tokens", len(g.mints))
 	}
 }

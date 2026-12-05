@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	repoHandbook = "anaes-data-lab/rch-handbooks-hugo"
-	repoRegional = "anaes-data-lab/rch-regional-hugo"
-	repoHome     = "anaes-data-lab/rch-dash-hugo"
+	repoHandbook = "example-org/handbook-site"
+	repoRegional = "example-org/regional-site"
+	repoHome     = "example-org/home-site"
 )
 
 // repoRolesConfig is a gateway broker serving three sites, each with its
@@ -22,7 +22,6 @@ const (
 func repoRolesConfig(t *testing.T, apiRoot string) *config.Config {
 	t.Helper()
 	cfg := gatewayConfig(t)
-	cfg.TrustRemoteRoles = true
 	cfg.AllowedRepos = []string{repoHandbook, repoRegional, repoHome}
 	cfg.RepoRoles = map[string][]string{
 		"handbook": {repoHandbook},
@@ -40,6 +39,7 @@ func repoRolesConfig(t *testing.T, apiRoot string) *config.Config {
 func signIn(t *testing.T, s *Server, roles *string) (Editor, string, bool) {
 	t.Helper()
 	h := validGatewayHeaders()
+	delete(h, gatewayRolesHeader)
 	if roles != nil {
 		h[gatewayRolesHeader] = *roles
 	}
@@ -123,7 +123,7 @@ func TestRepoRolesOneRoleForSeveralRepos(t *testing.T) {
 	cfg := repoRolesConfig(t, "")
 	cfg.RepoRoles["editor"] = []string{repoHandbook, repoHome}
 	ed, _, ok := signIn(t, newServer(cfg), ptr("editor"))
-	if !ok || !slices.Equal(ed.Repos, []string{repoHome, repoHandbook}) {
+	if !ok || !slices.Equal(ed.Repos, []string{repoHandbook, repoHome}) {
 		t.Fatalf("ok=%v repos=%v, want both, sorted", ok, ed.Repos)
 	}
 }
@@ -136,8 +136,7 @@ func TestRepoRolesRefusals(t *testing.T) {
 		{"no mapped role", ptr("user, editor")},
 		{"empty Remote-Roles", ptr("")},
 		{"near miss", ptr("handbooks, Handbook, handbook-editor")},
-		// The group fallback cannot say which sites a person edits.
-		{"no Remote-Roles, editor group present", nil},
+		{"no Remote-Roles", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -219,11 +218,11 @@ func TestRepoRolesScopedPaths(t *testing.T) {
 		"/graphql":    http.StatusForbidden,
 		// Encoded dot segments decode to "..", which the proxy refuses; the
 		// router itself redirects literal ones to the clean path.
-		"/repos/" + repoHandbook + "/contents/%2E%2E/%2E%2E/rch-regional-hugo/contents/x.md": http.StatusForbidden,
-		"/repos/" + repoHandbook + "/contents/%2e/x.md":                                      http.StatusForbidden,
-		"/repos/" + repoHandbook + "/contents/../../rch-regional-hugo/contents/x.md":         http.StatusTemporaryRedirect,
+		"/repos/" + repoHandbook + "/contents/%2E%2E/%2E%2E/regional-site/contents/x.md": http.StatusForbidden,
+		"/repos/" + repoHandbook + "/contents/%2e/x.md":                                  http.StatusForbidden,
+		"/repos/" + repoHandbook + "/contents/../../regional-site/contents/x.md":         http.StatusTemporaryRedirect,
 		// GitHub matches names without regard to case; the proxy does not.
-		"/repos/Anaes-Data-Lab/rch-handbooks-hugo": http.StatusForbidden,
+		"/repos/Example-Org/handbook-site": http.StatusForbidden,
 	} {
 		if code := apiStatus(t, s, tok, path); code != want {
 			t.Errorf("%s: status = %d, want %d", path, code, want)

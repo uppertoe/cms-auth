@@ -2,7 +2,7 @@
 title: Signing in and who may edit
 summary: How an editor is signed in through the gateway, how each site has its own editors, and how long an editing session lasts.
 weight: 1
-lastmod: 2026-12-05
+lastmod: 2026-12-06
 ---
 
 ## The path of a sign-in
@@ -52,9 +52,9 @@ token instead.
 
 ## Who may edit which site
 
-Each site has its own editing role in the gateway's CMS app. On the RCH
-server, for example, the roles are Handbook editor, Home page editor and
-Regional editor. An administrator gives a person the role for the site they
+Each site has its own editing role in the gateway's CMS app. On one server,
+for example, the roles are Handbook editor, Home page editor and Regional
+editor. An administrator gives a person the role for the site they
 edit on the CMS app's page in the gateway, as
 [the gateway's pages](../gateway/_index.md) describe.
 
@@ -67,8 +67,8 @@ therefore cannot change the home page, even though one broker serves both.
 
 The broker checks the map again on every request. If the owner removes a
 site from the map, tokens already issued stop reaching that site at once.
-The broker refuses to start if the map names a repository it is not allowed
-to touch, or names a role in the wrong form.
+The broker refuses to start without the map, if the map names a repository
+it is not allowed to touch, or if it names a role in the wrong form.
 
 ## How long a session lasts
 
@@ -84,7 +84,8 @@ to change the broker's signing key, which signs every editor out.
 
 ## The other way to sign in
 
-The broker can also sign editors in through an OpenID Connect provider such
-as Authelia, which it did before the platform had its own gateway. The data
-lab's servers now run the broker in gateway mode, and the OpenID Connect
-mode remains in the code for other deployments.
+The broker can also sign editors in through an OpenID Connect provider, which
+it did before the platform had its own gateway. Gateway mode is the default,
+and the data lab's servers run it. The OpenID Connect mode is optional and
+remains in the code for other deployments; whether it stays is an open
+decision.
