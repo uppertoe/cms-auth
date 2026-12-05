@@ -17,16 +17,23 @@ import (
 	"time"
 )
 
-// installationTokenMinter turns the shared GitHub App's private key into a
-// short-lived installation access token, scoped to the allow-listed repos with
-// only the permissions the CMS needs (contents: write). The token is cached and
-// reused until shortly before it expires. It is minted and held SERVER-SIDE and
-// is never handed to the browser — the API proxy injects it on the way out.
+// installationTokenMinter turns the shared GitHub App's private key into
+// short-lived installation access tokens, one for each repository, each scoped
+// to that repository alone with only the permission the CMS needs (contents:
+// write). A request for one site therefore carries a token that cannot reach
+// another site, whatever the proxy's path checks do. Each token is cached and
+// reused until shortly before it expires. Tokens are minted and held
+// SERVER-SIDE and never handed to the browser — the API proxy injects them on
+// the way out.
 type installationTokenMinter struct {
 	cfg reqConfig
 	hc  *http.Client
 
-	mu      sync.Mutex
+	mu     sync.Mutex
+	tokens map[string]cachedToken // keyed by owner/name
+}
+
+type cachedToken struct {
 	token   string
 	expires time.Time
 }
@@ -36,47 +43,48 @@ type reqConfig struct {
 	AppID          int64
 	InstallationID int64
 	Key            *rsa.PrivateKey
-	Repos          []string // owner/name
+	Repos          []string // owner/name; the only repositories a token is minted for
 	APIRoot        string
 }
 
 func newInstallationTokenMinter(c reqConfig, hc *http.Client) *installationTokenMinter {
-	return &installationTokenMinter{cfg: c, hc: hc}
+	return &installationTokenMinter{cfg: c, hc: hc, tokens: map[string]cachedToken{}}
 }
 
-// token returns a valid installation token, minting a fresh one if the cache is
-// empty or within a minute of expiry.
-func (m *installationTokenMinter) get(ctx context.Context) (string, error) {
+// get returns a valid installation token for one repository (owner/name),
+// minting a fresh one if that repository's cache entry is empty or within a
+// minute of expiry. A repository outside the configured list is refused, so a
+// slip in a caller can never mint a token for a repository nobody named.
+func (m *installationTokenMinter) get(ctx context.Context, repo string) (string, error) {
+	if !containsStr(m.cfg.Repos, repo) {
+		return "", fmt.Errorf("installation token: %q is not an allowed repository", repo)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.token != "" && time.Now().Before(m.expires.Add(-time.Minute)) {
-		return m.token, nil
+	if c, ok := m.tokens[repo]; ok && time.Now().Before(c.expires.Add(-time.Minute)) {
+		return c.token, nil
 	}
-	tok, exp, err := m.mint(ctx)
+	tok, exp, err := m.mint(ctx, repo)
 	if err != nil {
 		return "", err
 	}
-	m.token, m.expires = tok, exp
+	m.tokens[repo] = cachedToken{token: tok, expires: exp}
 	return tok, nil
 }
 
-func (m *installationTokenMinter) mint(ctx context.Context) (string, time.Time, error) {
+func (m *installationTokenMinter) mint(ctx context.Context, repo string) (string, time.Time, error) {
 	jwt, err := m.appJWT()
 	if err != nil {
 		return "", time.Time{}, err
 	}
 
-	// Scope the installation token to exactly the repos we serve, contents:write
-	// only — so a leaked token (it never leaves the server, but defence in depth)
-	// can do nothing beyond what the CMS itself does.
-	repoNames := make([]string, 0, len(m.cfg.Repos))
-	for _, r := range m.cfg.Repos {
-		if i := strings.LastIndexByte(r, '/'); i >= 0 {
-			repoNames = append(repoNames, r[i+1:])
-		}
-	}
+	// Scope the installation token to this one repository, contents:write
+	// only — so a leaked token (it never leaves the server, but defence in
+	// depth) can do nothing beyond what the CMS itself does on this site.
+	// GitHub takes the bare name; the owner is the installation's.
+	name := repo[strings.LastIndexByte(repo, '/')+1:]
 	body, _ := json.Marshal(map[string]any{
-		"repositories": repoNames,
+		"repositories": []string{name},
 		"permissions":  map[string]string{"contents": "write"},
 	})
 

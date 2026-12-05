@@ -99,7 +99,7 @@ func (o *oidcClient) authRedirectURL(ctx context.Context, state string) (string,
 
 // exchange swaps an authorization code for an access token, then reads the
 // editor's identity from the userinfo endpoint. Returning claims from userinfo
-// (rather than parsing the ID token) matches how Authelia's other clients here
+// (rather than parsing the ID token) matches how other clients of the provider
 // consume it and needs no JWKS verification: the response arrives directly from
 // the issuer over authenticated TLS.
 func (o *oidcClient) exchange(ctx context.Context, code string) (Editor, error) {

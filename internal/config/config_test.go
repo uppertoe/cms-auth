@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"strings"
 	"testing"
 )
 
@@ -61,67 +62,17 @@ func setGatewayEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("BASE_URL", "https://cms-auth.example.org")
 	t.Setenv("ALLOWED_ORIGINS", "https://handbook.example.org")
-	t.Setenv("ALLOWED_REPOS", "owner/repo")
+	t.Setenv("ALLOWED_REPOS", "owner/handbook,owner/regional")
 	t.Setenv("COMMITTER_EMAIL", "bot@example.org")
 	t.Setenv("GITHUB_APP_ID", "1")
 	t.Setenv("GITHUB_APP_INSTALLATION_ID", "2")
 	t.Setenv("GITHUB_APP_PRIVATE_KEY_B64", base64.StdEncoding.EncodeToString(testKeyPEM(t)))
 	t.Setenv("AUTH_MODE", "gateway")
 	t.Setenv("GATEWAY_SECRET", "gateway-secret-gateway-secret-0123")
-	t.Setenv("EDITOR_GROUP", "cms-editors")
-	t.Setenv("TRUST_REMOTE_ROLES", "")
-}
-
-func TestLoad_TrustRemoteRolesOffByDefault(t *testing.T) {
-	setGatewayEnv(t)
-	c, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if c.TrustRemoteRoles {
-		t.Error("TrustRemoteRoles is on without TRUST_REMOTE_ROLES")
-	}
-}
-
-func TestLoad_TrustRemoteRolesMakesEditorGroupOptional(t *testing.T) {
-	setGatewayEnv(t)
 	t.Setenv("TRUST_REMOTE_ROLES", "true")
+	t.Setenv("REPO_ROLES", "owner/handbook=handbook")
+	t.Setenv("EDITOR_ROLE", "")
 	t.Setenv("EDITOR_GROUP", "")
-	c, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if !c.TrustRemoteRoles || c.EditorGroup != "" {
-		t.Errorf("config = %+v", c)
-	}
-}
-
-func TestLoad_EditorRole(t *testing.T) {
-	for _, tc := range []struct{ env, want string }{
-		{"", "user"},
-		{"editor", "editor"},
-		{" editor ", "editor"},
-	} {
-		setGatewayEnv(t)
-		t.Setenv("EDITOR_ROLE", tc.env)
-		c, err := Load()
-		if err != nil {
-			t.Fatalf("EDITOR_ROLE=%q: Load: %v", tc.env, err)
-		}
-		if c.EditorRole != tc.want {
-			t.Errorf("EDITOR_ROLE=%q: EditorRole = %q, want %q", tc.env, c.EditorRole, tc.want)
-		}
-	}
-}
-
-func TestLoad_EditorRoleMustBeARoleName(t *testing.T) {
-	for _, v := range []string{"Editor", "editor,user", "editor user", "*"} {
-		setGatewayEnv(t)
-		t.Setenv("EDITOR_ROLE", v)
-		if _, err := Load(); err == nil {
-			t.Errorf("EDITOR_ROLE=%q was accepted", v)
-		}
-	}
 }
 
 func TestLoad_GatewayModeNeedsNoOIDC(t *testing.T) {
@@ -130,21 +81,84 @@ func TestLoad_GatewayModeNeedsNoOIDC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if c.AuthMode != "gateway" || c.EditorGroup != "cms-editors" {
+	if c.AuthMode != "gateway" || !c.TrustRemoteRoles || len(c.RepoRoles) != 1 {
 		t.Errorf("config = %+v", c)
 	}
 }
 
-func TestLoad_GatewayModeRejectsShortSecretOrNoGroup(t *testing.T) {
+func TestLoad_GatewayIsTheDefaultMode(t *testing.T) {
+	setGatewayEnv(t)
+	t.Setenv("AUTH_MODE", "")
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.AuthMode != "gateway" {
+		t.Errorf("AuthMode = %q, want gateway", c.AuthMode)
+	}
+	// Without AUTH_MODE, the OIDC settings are not what is asked for.
+	t.Setenv("GATEWAY_SECRET", "")
+	_, err = Load()
+	if err == nil || !strings.Contains(err.Error(), "GATEWAY_SECRET") || strings.Contains(err.Error(), "OIDC") {
+		t.Errorf("err = %v, want GATEWAY_SECRET missing and no OIDC setting asked for", err)
+	}
+}
+
+func TestLoad_GatewayModeRefusesToStartWithoutRepoRoles(t *testing.T) {
+	for _, v := range []string{"", "   "} {
+		setGatewayEnv(t)
+		t.Setenv("REPO_ROLES", v)
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), "REPO_ROLES") {
+			t.Errorf("REPO_ROLES=%q: err = %v, want REPO_ROLES missing", v, err)
+		}
+	}
+}
+
+func TestLoad_GatewayModeNeedsTrustRemoteRoles(t *testing.T) {
+	for _, v := range []string{"", "false"} {
+		setGatewayEnv(t)
+		t.Setenv("TRUST_REMOTE_ROLES", v)
+		if _, err := Load(); err == nil {
+			t.Errorf("TRUST_REMOTE_ROLES=%q was accepted", v)
+		}
+	}
+}
+
+func TestLoad_GatewayModeRefusesRetiredSettings(t *testing.T) {
+	for _, name := range []string{"EDITOR_ROLE", "EDITOR_GROUP"} {
+		setGatewayEnv(t)
+		t.Setenv(name, "editor")
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s set: err = %v, want a refusal naming it", name, err)
+		}
+	}
+}
+
+func TestLoad_GatewayModeRejectsShortSecret(t *testing.T) {
 	setGatewayEnv(t)
 	t.Setenv("GATEWAY_SECRET", "short")
 	if _, err := Load(); err == nil {
 		t.Error("expected error for a short GATEWAY_SECRET")
 	}
+}
+
+func TestLoad_OIDCModeStillLoads(t *testing.T) {
 	setGatewayEnv(t)
-	t.Setenv("EDITOR_GROUP", "")
-	if _, err := Load(); err == nil {
-		t.Error("expected error without EDITOR_GROUP")
+	t.Setenv("AUTH_MODE", "oidc")
+	t.Setenv("REPO_ROLES", "")
+	t.Setenv("TRUST_REMOTE_ROLES", "")
+	t.Setenv("GATEWAY_SECRET", "")
+	t.Setenv("OIDC_ISSUER", "https://sso.example.org")
+	t.Setenv("OIDC_CLIENT_ID", "cms-auth")
+	t.Setenv("OIDC_CLIENT_SECRET", "secret")
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.AuthMode != "oidc" || c.RepoRoles != nil {
+		t.Errorf("config = %+v", c)
 	}
 }
 
@@ -159,9 +173,6 @@ func TestLoad_RejectsUnknownMode(t *testing.T) {
 func setRepoRolesEnv(t *testing.T) {
 	t.Helper()
 	setGatewayEnv(t)
-	t.Setenv("TRUST_REMOTE_ROLES", "true")
-	t.Setenv("ALLOWED_REPOS", "owner/handbook,owner/regional")
-	t.Setenv("EDITOR_ROLE", "")
 }
 
 func TestLoad_RepoRoles(t *testing.T) {
@@ -192,17 +203,6 @@ func TestLoad_RepoRoles(t *testing.T) {
 	}
 }
 
-func TestLoad_RepoRolesUnsetKeepsSingleRole(t *testing.T) {
-	setGatewayEnv(t)
-	c, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if c.RepoRoles != nil {
-		t.Errorf("RepoRoles = %v, want nil", c.RepoRoles)
-	}
-}
-
 func TestLoad_RepoRolesRefused(t *testing.T) {
 	cases := []struct {
 		name string
@@ -219,6 +219,7 @@ func TestLoad_RepoRolesRefused(t *testing.T) {
 		{"wildcard role", map[string]string{"REPO_ROLES": "owner/handbook=*"}},
 		{"with EDITOR_ROLE", map[string]string{"REPO_ROLES": "owner/handbook=handbook", "EDITOR_ROLE": "editor"}},
 		{"roles not trusted", map[string]string{"REPO_ROLES": "owner/handbook=handbook", "TRUST_REMOTE_ROLES": "false"}},
+		{"oidc mode, roles not trusted", map[string]string{"REPO_ROLES": "owner/handbook=handbook", "AUTH_MODE": "oidc", "TRUST_REMOTE_ROLES": "", "OIDC_ISSUER": "https://sso.example.org", "OIDC_CLIENT_ID": "x", "OIDC_CLIENT_SECRET": "y"}},
 		{"oidc mode", map[string]string{"REPO_ROLES": "owner/handbook=handbook", "AUTH_MODE": "oidc", "OIDC_ISSUER": "https://sso.example.org", "OIDC_CLIENT_ID": "x", "OIDC_CLIENT_SECRET": "y"}},
 	}
 	for _, tc := range cases {

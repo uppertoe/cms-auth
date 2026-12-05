@@ -10,29 +10,21 @@ import (
 )
 
 // Gateway mode: the broker sits behind an authenticating reverse proxy (the
-// estate gateway) that signs the editor in before /auth is reached and adds
-// Remote-Email and Remote-Groups. The proxy also injects X-Gateway-Secret,
+// gateway) that signs the editor in before /auth is reached and adds
+// Remote-Email and Remote-Roles. The proxy also injects X-Gateway-Secret,
 // and the identity headers are trusted only alongside it, so a request that
 // reaches the broker any other way cannot assert an identity. The proxy must
 // gate /auth only: /api stays authenticated by the session token, because the
 // CMS calls it cross-origin without the gateway cookie.
 //
-// With TRUST_REMOTE_ROLES on, the gateway's role guard is the authority on
-// who edits: a Remote-Roles list containing EDITOR_ROLE (by default "user")
-// admits the editor, and a Remote-Roles list without it is refused outright. Only when Remote-Roles is
-// absent does the broker fall back to EDITOR_GROUP in Remote-Groups. With the
-// setting off, Remote-Roles is ignored entirely.
-//
-// With REPO_ROLES set as well, each site has its own editing role. The
-// editor is admitted by holding at least one mapped role, the session token
-// lists exactly the repositories those roles allow, and the proxy refuses
-// every other repository. A request without Remote-Roles is refused, because
-// a group cannot say which sites a person edits.
+// REPO_ROLES gives each site its own editing role. The editor is admitted by
+// holding at least one mapped role, the session token lists exactly the
+// repositories those roles allow, and the proxy refuses every other
+// repository. A request without Remote-Roles is refused.
 
 const (
 	gatewaySecretHeader = "X-Gateway-Secret"
 	gatewayEmailHeader  = "Remote-Email"
-	gatewayGroupsHeader = "Remote-Groups"
 	gatewayRolesHeader  = "Remote-Roles"
 )
 
@@ -69,17 +61,11 @@ func (s *Server) gatewayEditor(r *http.Request) (Editor, string) {
 	if !gatewayEmailPattern.MatchString(email) {
 		return Editor{}, "Remote-Email is not a plain address"
 	}
-	if len(s.cfg.RepoRoles) > 0 {
-		repos, reason := s.gatewayEditorRepos(r)
-		if reason != "" {
-			return Editor{}, reason
-		}
-		return Editor{Sub: email, Email: email, Name: nameFromEmail(email), Repos: repos}, ""
-	}
-	if reason := s.gatewayEditorRight(r); reason != "" {
+	repos, reason := s.gatewayEditorRepos(r)
+	if reason != "" {
 		return Editor{}, reason
 	}
-	return Editor{Sub: email, Email: email, Name: nameFromEmail(email)}, ""
+	return Editor{Sub: email, Email: email, Name: nameFromEmail(email), Repos: repos}, ""
 }
 
 // gatewayEditorRepos returns the repositories the editor's roles allow under
@@ -104,26 +90,6 @@ func (s *Server) gatewayEditorRepos(r *http.Request) ([]string, string) {
 	}
 	sort.Strings(repos)
 	return repos, ""
-}
-
-// gatewayEditorRight checks that the gateway says this person may edit, by
-// Remote-Roles when trusted and present, else by EDITOR_GROUP.
-func (s *Server) gatewayEditorRight(r *http.Request) string {
-	if s.cfg.TrustRemoteRoles {
-		if values := r.Header.Values(gatewayRolesHeader); len(values) > 0 {
-			if !containsStr(splitHeaderList(strings.Join(values, ",")), s.cfg.EditorRole) {
-				return "Remote-Roles lacks " + s.cfg.EditorRole
-			}
-			return ""
-		}
-	}
-	if s.cfg.EditorGroup == "" {
-		return "no Remote-Roles and no EDITOR_GROUP to fall back to"
-	}
-	if !containsStr(splitHeaderList(r.Header.Get(gatewayGroupsHeader)), s.cfg.EditorGroup) {
-		return "missing editor group"
-	}
-	return ""
 }
 
 func splitHeaderList(v string) []string {

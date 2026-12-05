@@ -16,8 +16,8 @@ func gatewayConfig(t *testing.T) *config.Config {
 	cfg := testConfig(t)
 	cfg.AuthMode = "gateway"
 	cfg.GatewaySecret = testGatewaySecret
-	cfg.EditorGroup = "cms-editors"
-	cfg.EditorRole = "user" // the default Load gives
+	cfg.TrustRemoteRoles = true
+	cfg.RepoRoles = map[string][]string{"handbook": {cfg.AllowedRepos[0]}}
 	return cfg
 }
 
@@ -33,7 +33,7 @@ func validGatewayHeaders() map[string]string {
 	return map[string]string{
 		gatewaySecretHeader: testGatewaySecret,
 		gatewayEmailHeader:  "Jane.Citizen@Example.org",
-		gatewayGroupsHeader: "user, cms-editors",
+		gatewayRolesHeader:  "user, handbook",
 	}
 }
 
@@ -65,8 +65,9 @@ func TestGatewayAuthRefusals(t *testing.T) {
 		"no email":       func(h map[string]string) { delete(h, gatewayEmailHeader) },
 		"break-glass":    func(h map[string]string) { h[gatewayEmailHeader] = "breakglass:ward-4" },
 		"not an address": func(h map[string]string) { h[gatewayEmailHeader] = "jane" },
-		"no group":       func(h map[string]string) { h[gatewayGroupsHeader] = "user" },
-		"group prefix":   func(h map[string]string) { h[gatewayGroupsHeader] = "cms-editors-old" },
+		"no roles":       func(h map[string]string) { delete(h, gatewayRolesHeader) },
+		"no mapped role": func(h map[string]string) { h[gatewayRolesHeader] = "user" },
+		"role prefix":    func(h map[string]string) { h[gatewayRolesHeader] = "handbooks" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -123,128 +124,30 @@ func gatewayOutcome(t *testing.T, cfg *config.Config, h map[string]string) bool 
 	return false
 }
 
-func TestGatewayRemoteRolesIgnoredWhenNotTrusted(t *testing.T) {
-	// A forged Remote-Roles neither admits someone without the group...
+// The group fallback is gone: a group cannot say which sites a person
+// edits, so Remote-Groups admits nobody, whatever it holds.
+func TestGatewayIgnoresRemoteGroups(t *testing.T) {
 	h := validGatewayHeaders()
-	h[gatewayGroupsHeader] = "user"
-	h[gatewayRolesHeader] = "user"
+	delete(h, gatewayRolesHeader)
+	h["Remote-Groups"] = "user, cms-editors, handbook"
 	if gatewayOutcome(t, gatewayConfig(t), h) {
-		t.Error("forged Remote-Roles admitted an editor with the setting off")
-	}
-	// ...nor refuses someone with it.
-	h = validGatewayHeaders()
-	h[gatewayRolesHeader] = "viewer"
-	if !gatewayOutcome(t, gatewayConfig(t), h) {
-		t.Error("Remote-Roles refused a group member with the setting off")
+		t.Error("Remote-Groups admitted an editor without Remote-Roles")
 	}
 }
 
-func TestGatewayTrustedRemoteRoles(t *testing.T) {
-	cases := []struct {
-		name   string
-		roles  *string // nil: header absent
-		groups string
-		want   bool
-	}{
-		{"user role, no group", ptr("user"), "", true},
-		{"user among roles", ptr("admin, user"), "", true},
-		{"roles lack user", ptr("admin"), "cms-editors", false},
-		{"empty roles", ptr(""), "cms-editors", false},
-		{"role prefix", ptr("users"), "cms-editors", false},
-		{"no header, group", nil, "cms-editors", true},
-		{"no header, no group", nil, "user", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := gatewayConfig(t)
-			cfg.TrustRemoteRoles = true
-			h := validGatewayHeaders()
-			h[gatewayGroupsHeader] = tc.groups
-			if tc.roles != nil {
-				h[gatewayRolesHeader] = *tc.roles
-			}
-			if got := gatewayOutcome(t, cfg, h); got != tc.want {
-				t.Errorf("admitted = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestGatewayTrustedRemoteRolesEditorRole(t *testing.T) {
-	cases := []struct {
-		name  string
-		roles string
-		want  bool
-	}{
-		{"editor alone", "editor", true},
-		{"editor among roles", "admin,editor", true},
-		{"editor with spaces", "admin, editor", true},
-		{"lacks editor", "user,admin", false},
-		{"user alone", "user", false},
-		{"empty", "", false},
-		{"editor as a prefix", "editors", false},
-		{"editor as a suffix", "cms-editor", false},
-		{"part of editor", "edit", false},
-		{"editor in capitals", "Editor", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := gatewayConfig(t)
-			cfg.TrustRemoteRoles = true
-			cfg.EditorRole = "editor"
-			h := validGatewayHeaders()
-			h[gatewayRolesHeader] = tc.roles
-			if got := gatewayOutcome(t, cfg, h); got != tc.want {
-				t.Errorf("admitted = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestGatewayEditorRoleIgnoredWhenNotTrusted(t *testing.T) {
-	// With TRUST_REMOTE_ROLES off, EDITOR_ROLE changes nothing: the group
-	// decides, whatever Remote-Roles says.
+// A broker built without REPO_ROLES (Load refuses to, but a Server could be
+// made that way) admits nobody, rather than every role holder.
+func TestGatewayWithoutRepoRolesAdmitsNobody(t *testing.T) {
 	cfg := gatewayConfig(t)
-	cfg.EditorRole = "editor"
-	h := validGatewayHeaders()
-	h[gatewayRolesHeader] = "user"
-	if !gatewayOutcome(t, cfg, h) {
-		t.Error("a group member was refused with the setting off")
-	}
-	h = validGatewayHeaders()
-	h[gatewayGroupsHeader] = "user"
-	h[gatewayRolesHeader] = "editor"
-	if gatewayOutcome(t, cfg, h) {
-		t.Error("Remote-Roles editor admitted someone without the group with the setting off")
-	}
-}
-
-func TestGatewayTrustedRemoteRolesWithoutEditorGroup(t *testing.T) {
-	cfg := gatewayConfig(t)
-	cfg.TrustRemoteRoles = true
-	cfg.EditorGroup = ""
-
-	h := validGatewayHeaders()
-	h[gatewayRolesHeader] = "user"
-	if !gatewayOutcome(t, cfg, h) {
-		t.Error("Remote-Roles user refused without EDITOR_GROUP")
-	}
-	// Without Remote-Roles there is no group to fall back to, so even an
-	// empty group list cannot match the empty EDITOR_GROUP.
-	for _, groups := range []string{"user, cms-editors", ""} {
-		h = validGatewayHeaders()
-		h[gatewayGroupsHeader] = groups
-		if gatewayOutcome(t, cfg, h) {
-			t.Errorf("fallback admitted groups %q without EDITOR_GROUP", groups)
-		}
+	cfg.RepoRoles = nil
+	if gatewayOutcome(t, cfg, validGatewayHeaders()) {
+		t.Error("a session was issued with no REPO_ROLES")
 	}
 }
 
 func TestGatewaySecretCheckedBeforeRemoteRoles(t *testing.T) {
 	cfg := gatewayConfig(t)
-	cfg.TrustRemoteRoles = true
 	h := validGatewayHeaders()
-	h[gatewayRolesHeader] = "user"
 	delete(h, gatewaySecretHeader)
 	if gatewayOutcome(t, cfg, h) {
 		t.Error("Remote-Roles admitted a request without the gateway secret")

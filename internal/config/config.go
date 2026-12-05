@@ -2,11 +2,12 @@
 //
 // cms-auth is a small, stateless broker that lets a Git-based CMS (Decap and
 // other Netlify-CMS-protocol editors) commit through a SHARED GitHub App,
-// while the editor authenticates against an OIDC provider (Authelia here) — so
-// editors need no GitHub account of their own. It has two jobs:
+// while the editor signs in through an authenticating reverse proxy (gateway
+// mode, the default) or, optionally, an OIDC provider — so editors need no
+// GitHub account of their own. It has two jobs:
 //
-//   - the OIDC leg (/auth, /callback): log the editor in and mint a signed,
-//     short-lived SESSION token carrying their identity (never a GitHub
+//   - the sign-in leg (/auth, and /callback in OIDC mode): mint a signed,
+//     short-lived SESSION token carrying the editor's identity (never a GitHub
 //     credential), handed to the CMS via the postMessage handshake; and
 //   - the API proxy (/api): validate that session token, inject a server-held
 //     GitHub App installation token (which never reaches the browser), and
@@ -42,32 +43,28 @@ type Config struct {
 	// (CORS). These are the CMS admin pages, e.g. https://handbook.example.org.
 	AllowedOrigins []string
 
-	// AuthMode picks how editors sign in: "oidc" (default) runs the OIDC leg
-	// against a provider; "gateway" trusts the identity headers of an
-	// authenticating reverse proxy on /auth (see gateway.go).
+	// AuthMode picks how editors sign in: "gateway" (the default) trusts the
+	// identity headers of an authenticating reverse proxy on /auth (see
+	// gateway.go); "oidc", which is optional, runs the OIDC leg against a
+	// provider.
 	AuthMode string
 
 	// --- Gateway mode ---
 	// GatewaySecret is the value the proxy injects as X-Gateway-Secret; the
-	// identity headers are ignored without it. EditorGroup is the group the
-	// identity must carry; gateway mode requires it unless TrustRemoteRoles
-	// is on, when it is only the fallback for a request without Remote-Roles.
-	// TrustRemoteRoles admits an editor whose Remote-Roles contains
-	// EditorRole, the name of the gateway's editing role for the CMS.
+	// identity headers are ignored without it. TrustRemoteRoles must be on:
+	// it records that the proxy strips a client-sent Remote-Roles, which is
+	// what makes the header safe to read.
 	GatewaySecret    string
-	EditorGroup      string
 	TrustRemoteRoles bool
-	EditorRole       string
 
-	// RepoRoles, when set, gives each site its own editors: it maps each
-	// gateway role to the repositories its holders may commit to. An editor
-	// is admitted by holding at least one mapped role, and the session token
-	// carries exactly the repositories those roles allow. It requires
-	// gateway mode with TrustRemoteRoles, and it replaces EditorRole and the
-	// EditorGroup fallback. Empty keeps the single-role behaviour.
+	// RepoRoles gives each site its own editors: it maps each gateway role to
+	// the repositories its holders may commit to. An editor is admitted by
+	// holding at least one mapped role, and the session token carries exactly
+	// the repositories those roles allow. Gateway mode requires it; OIDC mode
+	// refuses it.
 	RepoRoles map[string][]string
 
-	// --- OIDC (this broker is a confidential client of the provider) ---
+	// --- OIDC (optional; this broker is a confidential client of the provider) ---
 	OIDCIssuer       string // e.g. https://sso.example.org (discovery base)
 	OIDCClientID     string
 	OIDCClientSecret string
@@ -112,11 +109,9 @@ func Load() (*Config, error) {
 		ListenAddr:       envOr("LISTEN_ADDR", ":8080"),
 		BaseURL:          strings.TrimRight(os.Getenv("BASE_URL"), "/"),
 		AllowedOrigins:   splitClean(os.Getenv("ALLOWED_ORIGINS")),
-		AuthMode:         envOr("AUTH_MODE", "oidc"),
+		AuthMode:         envOr("AUTH_MODE", "gateway"),
 		GatewaySecret:    os.Getenv("GATEWAY_SECRET"),
-		EditorGroup:      os.Getenv("EDITOR_GROUP"),
 		TrustRemoteRoles: envBool("TRUST_REMOTE_ROLES", false),
-		EditorRole:       strings.TrimSpace(envOr("EDITOR_ROLE", "user")),
 		OIDCIssuer:       strings.TrimRight(os.Getenv("OIDC_ISSUER"), "/"),
 		OIDCClientID:     os.Getenv("OIDC_CLIENT_ID"),
 		OIDCClientSecret: os.Getenv("OIDC_CLIENT_SECRET"),
@@ -147,14 +142,23 @@ func Load() (*Config, error) {
 		req("OIDC_CLIENT_SECRET", c.OIDCClientSecret)
 	case "gateway":
 		req("GATEWAY_SECRET", c.GatewaySecret)
-		if !c.TrustRemoteRoles {
-			req("EDITOR_GROUP", c.EditorGroup)
-		}
 		if c.GatewaySecret != "" && len(c.GatewaySecret) < 32 {
 			return nil, fmt.Errorf("GATEWAY_SECRET must be at least 32 characters")
 		}
-		if !roleNamePattern.MatchString(c.EditorRole) {
-			return nil, fmt.Errorf("EDITOR_ROLE must be a role name (lower-case letters, digits, - and _), not %q", c.EditorRole)
+		// The single shared editing role and the group fallback are gone:
+		// each site's editors come from REPO_ROLES. A setting that is no
+		// longer read refuses to start, rather than leaving the operator
+		// believing it still limits who edits.
+		for _, old := range []string{"EDITOR_ROLE", "EDITOR_GROUP"} {
+			if os.Getenv(old) != "" {
+				return nil, fmt.Errorf("%s is no longer read; REPO_ROLES names each site's editing role", old)
+			}
+		}
+		if !c.TrustRemoteRoles {
+			return nil, fmt.Errorf("gateway mode needs TRUST_REMOTE_ROLES=true, set once the proxy strips a client-sent Remote-Roles")
+		}
+		if strings.TrimSpace(os.Getenv("REPO_ROLES")) == "" {
+			missing = append(missing, "REPO_ROLES")
 		}
 	default:
 		return nil, fmt.Errorf("AUTH_MODE must be oidc or gateway, not %q", c.AuthMode)
@@ -167,11 +171,8 @@ func Load() (*Config, error) {
 		missing = append(missing, "ALLOWED_REPOS")
 	}
 	if v := strings.TrimSpace(os.Getenv("REPO_ROLES")); v != "" {
-		if c.AuthMode != "gateway" || !c.TrustRemoteRoles {
-			return nil, fmt.Errorf("REPO_ROLES needs AUTH_MODE=gateway and TRUST_REMOTE_ROLES=true")
-		}
-		if os.Getenv("EDITOR_ROLE") != "" {
-			return nil, fmt.Errorf("set REPO_ROLES or EDITOR_ROLE, not both: REPO_ROLES names each site's editing role")
+		if c.AuthMode != "gateway" {
+			return nil, fmt.Errorf("REPO_ROLES needs AUTH_MODE=gateway")
 		}
 		c.RepoRoles, err = parseRepoRoles(v, c.AllowedRepos)
 		if err != nil {

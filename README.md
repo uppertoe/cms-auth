@@ -4,8 +4,9 @@ A tiny, stateless **auth broker for a Git-based CMS** (Decap CMS and other
 Netlify-CMS-protocol editors). It lets editors who have **no GitHub account**
 sign in through an **authenticating reverse proxy** (gateway mode) and commit
 through a **single shared GitHub App**, with each commit **authored as the
-signed-in editor**. Gateway mode is the one the servers run. Signing in with
-an **OIDC provider** such as Authelia is still supported as the alternative.
+signed-in editor**. Gateway mode is the default and the one the servers run.
+Signing in with an **OIDC provider** instead is optional, and is described
+under "OIDC mode (optional)".
 
 The GitHub App credential is minted and held **server-side** and never reaches
 the browser.
@@ -28,7 +29,8 @@ your editors don't (and won't) have GitHub accounts, that model doesn't work.
    short-lived **session token**, not a GitHub credential.
 2. **A commit proxy.** The CMS points its `api_root` at `/api`. The broker
    validates the session token, injects a **GitHub App installation token**
-   (scoped to the allow-listed repos, `contents:write`, ~1 h, cached), rewrites
+   (scoped to the one repository the request names, `contents:write`, ~1 h,
+   cached for each repository), rewrites
    each commit's **author** to the editor (committer stays the bot), and forwards
    to `api.github.com`.
 
@@ -39,13 +41,30 @@ produce natively (the same shape the `aws-cognito-github-proxy` backend relies o
 | Call | What the proxy does | Why |
 | --- | --- | --- |
 | `GET /user` | **synthesised** from the signed-in editor (not proxied) | installation tokens have no user; keeps the CMS's displayed identity == the stamped commit author |
-| `GET /repos/{owner}/{repo}` | forwarded, then a `permissions` block **injected** with `admin`, `maintain`, `push`, `triage` and `pull` all set to true | `hasWriteAccess()` reads `permissions.push`, absent from an installation-token response; the block only answers the CMS's check and does not widen the token, which stays limited to `contents:write` on `ALLOWED_REPOS` |
-| `POST .../git/commits`, `PUT/DELETE .../contents/*` | commit **author** set to the editor, committer to the bot | the "who edited" record, sourced from the sign-in |
+| `GET /repos/{owner}/{repo}` | forwarded, then a `permissions` block **injected** with `admin`, `maintain`, `push`, `triage` and `pull` all set to true | `hasWriteAccess()` reads `permissions.push`, absent from an installation-token response; the block only answers the CMS's check and does not widen the token, which stays limited to `contents:write` on that one repository |
+| `POST .../git/commits` | commit **author** set to the editor, committer to the bot | the "who edited" record, sourced from the sign-in |
 
-Everything else is proxied unchanged. This surface is version-coupled to the
-`github` backend, so the CMS bundle is pinned and these three behaviours are
-covered by tests — a Decap upgrade that changes the contract fails there, not in
-an editor's browser.
+The proxy forwards only the calls Decap's `github` backend makes with
+`publish_mode: simple`, read from the backend's source at `decap-cms@3.14.1`
+and listed in `decapAllowed` (`internal/relay/proxy.go`):
+
+| Method | Path under `/repos/{owner}/{repo}` | Decap's use |
+| --- | --- | --- |
+| `GET` | the repository itself | `hasWriteAccess` |
+| `GET` | `branches/{branch}` | `getDefaultBranch` |
+| `GET` | `git/trees/{ref}:{folder}` | `listFiles`, `getFileSha` |
+| `GET` | `git/blobs/{sha}` | `readFile` and the media library |
+| `GET` | `commits?path=…&sha=…` | `readFileMetadata` (who changed a file last) |
+| `POST` | `git/blobs`, `git/trees`, `git/commits` | `uploadBlob`, `createTree`, `createCommit` |
+| `PATCH` | `git/refs/heads/{branch}` | `patchBranch` |
+
+Every other call, including the Contents API, webhooks, collaborators,
+GraphQL, and the editorial workflow's pull requests and labels, is refused
+with 403 before it reaches GitHub. A site that turns on the editorial
+workflow or open authoring needs this list widened first. The surface is
+version-coupled to the `github` backend, so the CMS bundle is pinned and
+the list and the three behaviours above are covered by tests. Before a Decap
+upgrade, compare the backend's `API.ts` with the list.
 
 One broker + one GitHub App serves any number of CMS sites: each site points its
 config here and is added to `ALLOWED_ORIGINS` and `ALLOWED_REPOS`.
@@ -65,13 +84,11 @@ config here and is added to `ALLOWED_ORIGINS` and `ALLOWED_REPOS`.
 | --- | --- | --- | --- |
 | `BASE_URL` | ✅ | | public origin of this broker, e.g. `https://cms-auth.example.org`. Redirect URI is `${BASE_URL}/callback`. |
 | `ALLOWED_ORIGINS` | ✅ | | comma-separated CMS admin origins (postMessage target **and** CORS allow-list) |
-| `ALLOWED_REPOS` | ✅ | | comma-separated `owner/name` the proxy may touch; the installation token is scoped to exactly these |
-| `AUTH_MODE` | | `oidc` | `gateway` trusts an authenticating reverse proxy (see "Gateway mode"), and the servers set it; `oidc`, the default, runs the OIDC flow |
+| `ALLOWED_REPOS` | ✅ | | comma-separated `owner/name` the proxy may touch; each installation token is scoped to one of these |
+| `AUTH_MODE` | | `gateway` | `gateway` trusts an authenticating reverse proxy (see "Gateway mode"); `oidc` runs the optional OIDC flow |
 | `GATEWAY_SECRET` | gateway | | 32+ characters; the proxy injects it as `X-Gateway-Secret`, and the identity headers are ignored without it |
-| `EDITOR_GROUP` | gateway* | | the group `Remote-Groups` must contain (`*` optional when `TRUST_REMOTE_ROLES` is on) |
-| `TRUST_REMOTE_ROLES` | | `false` | admit the editor by the gateway's `Remote-Roles` (see "Gateway mode") |
-| `EDITOR_ROLE` | | `user` | the role `Remote-Roles` must contain when `TRUST_REMOTE_ROLES` is on, matched exactly; not used with `REPO_ROLES` |
-| `REPO_ROLES` | | | comma-separated `owner/name=role` entries giving each site its own editing role (see "Editors for each site"); needs `TRUST_REMOTE_ROLES=true`, and every repository must be in `ALLOWED_REPOS` |
+| `TRUST_REMOTE_ROLES` | gateway | `false` | must be `true` in gateway mode, once the proxy strips a client-sent `Remote-Roles` |
+| `REPO_ROLES` | gateway | | comma-separated `owner/name=role` entries giving each site its own editing role (see "Editors for each site"); every repository must be in `ALLOWED_REPOS` |
 | `OIDC_ISSUER` | oidc | | issuer base, e.g. `https://sso.example.org` (endpoints via discovery) |
 | `OIDC_CLIENT_ID` | oidc | | OIDC client id registered with the provider |
 | `OIDC_CLIENT_SECRET` | oidc | | OIDC client secret (confidential client) |
@@ -93,12 +110,16 @@ config here and is added to `ALLOWED_ORIGINS` and `ALLOWED_REPOS`.
 Endpoint overrides `OIDC_AUTH_URL` / `OIDC_TOKEN_URL` / `OIDC_USERINFO_URL` skip
 discovery (used in tests / providers without a discovery document).
 
+`EDITOR_ROLE` and `EDITOR_GROUP` are no longer read. In gateway mode the
+broker refuses to start if either is set, so that nobody is left believing
+one of them still limits who edits; `REPO_ROLES` replaces both.
+
 ### Gateway mode
 
 With `AUTH_MODE=gateway`, the broker runs behind an authenticating reverse
 proxy that signs the editor in before `/auth` is reached. `/auth` then reads
-`Remote-Email` and `Remote-Groups`, checks `EDITOR_GROUP`, and completes the
-postMessage handshake at once; there is no `/callback`. The commit author's
+`Remote-Email` and `Remote-Roles`, checks the roles against `REPO_ROLES`, and
+completes the postMessage handshake at once; there is no `/callback`. The commit author's
 name is built from the email address ("jane.citizen@…" becomes "Jane
 Citizen"). The proxy must:
 
@@ -110,32 +131,16 @@ Citizen"). The proxy must:
 Break-glass identities (`breakglass:…`) and anything that is not a plain
 email address are refused.
 
-The broker checks `X-Gateway-Secret` first, then the email, then the editor's
-role. With `TRUST_REMOTE_ROLES=true`, the gateway decides who edits. A
-`Remote-Roles` list that contains `EDITOR_ROLE` admits the editor, and a
-`Remote-Roles` list without it is refused, with no fallback to groups. The
-match is exact: with `EDITOR_ROLE=editor`, a list holding `editors`,
-`cms-editor` or `Editor` is refused. `EDITOR_ROLE` defaults to `user` for
-the deployments that predate it, and the broker refuses to start if it is
-not a role name (lower-case letters, digits, `-` and `_`). If `Remote-Roles`
-is absent, the broker falls back to `EDITOR_GROUP`, and if `EDITOR_GROUP` is
-unset as well, the request is refused. The proxy must strip any client-sent
-`Remote-Roles` before setting its own, as the gateway's
-`auth_gate_role "cms" "editor"` guard does.
-
-The gateway sends only the roles a person holds in the app, so someone who
-holds only Editor arrives with `Remote-Roles: editor`, not `user`. Set
-`EDITOR_ROLE` to the role the guard on `/auth` requires, and give editors
-that role on the gateway before the broker starts requiring it.
-
-With `TRUST_REMOTE_ROLES` off, which is the default, the broker ignores
-`Remote-Roles` and `EDITOR_ROLE` and admits only members of `EDITOR_GROUP`.
+The broker checks `X-Gateway-Secret` first, then the email, then the
+editor's roles. The proxy must strip any client-sent `Remote-Roles` before
+setting its own, as the gateway's guards do; `TRUST_REMOTE_ROLES=true`
+records that it does, and gateway mode refuses to start without it.
+`Remote-Groups` is not read.
 
 ### Editors for each site
 
-Without `REPO_ROLES`, an editor admitted by `EDITOR_ROLE` can commit to every
-repository in `ALLOWED_REPOS`. When one broker serves sites run by different
-people, set `REPO_ROLES` so that each site has its own editing role:
+Gateway mode requires `REPO_ROLES`, which gives each site its own editing
+role:
 
 ```
 REPO_ROLES=your-org/handbook-site=handbook,your-org/regional-site=regional
@@ -145,15 +150,12 @@ Each entry names a repository and the gateway role whose holders may commit
 to it. A role may be listed against several repositories, and a repository
 against several roles. The broker refuses to start if an entry is not in the
 form `owner/name=role`, if the role is not a role name, if the repository is
-not in `ALLOWED_REPOS`, if `TRUST_REMOTE_ROLES` is off, or if `EDITOR_ROLE` is
-set as well.
+not in `ALLOWED_REPOS`, or if `REPO_ROLES` is empty.
 
-With `REPO_ROLES` set, the broker admits an editor whose `Remote-Roles` holds
-at least one mapped role, and the session token lists exactly the
-repositories those roles allow. The proxy refuses any other repository, and
-refuses `/user/*`, which cannot be tied to one repository. A request without
-`Remote-Roles` is refused, because a group cannot say which sites a person
-edits. A session token issued before `REPO_ROLES` was set carries no list, so
+The broker admits an editor whose `Remote-Roles` holds at least one mapped
+role, and the session token lists exactly the repositories those roles
+allow. The proxy refuses any other repository. A request without
+`Remote-Roles` is refused. A session token issued before `REPO_ROLES` was set carries no list, so
 the proxy refuses it and the CMS asks the editor to sign in again. Removing
 a repository from `REPO_ROLES` stops issued tokens reaching it straight away,
 not at their expiry.
@@ -194,16 +196,22 @@ docker run --rm -p 8080:8080 \
   -e ALLOWED_ORIGINS=https://handbook.example.org \
   -e ALLOWED_REPOS=your-org/your-hugo-site \
   -e AUTH_MODE=gateway -e GATEWAY_SECRET=… \
-  -e TRUST_REMOTE_ROLES=true -e EDITOR_ROLE=editor \
+  -e TRUST_REMOTE_ROLES=true -e REPO_ROLES=your-org/your-hugo-site=editor \
   -e GITHUB_APP_ID=… -e GITHUB_APP_INSTALLATION_ID=… \
   -e GITHUB_APP_PRIVATE_KEY_B64=… \
   -e COMMITTER_EMAIL=bot@example.org \
   ghcr.io/uppertoe/cms-auth:latest
 ```
 
-For OIDC mode, leave out the gateway settings and set `OIDC_ISSUER`,
-`OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and, if only one group may edit,
-`OIDC_EDITOR_GROUP`.
+## OIDC mode (optional)
+
+OIDC mode is for an organisation that has an OIDC provider and no gateway.
+No server in the platform runs it, and whether it stays in the broker is an
+open decision. To use it, set `AUTH_MODE=oidc`, leave out the gateway
+settings, and set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and,
+if only one group may edit, `OIDC_EDITOR_GROUP`. An OIDC editor can commit to
+every repository in `ALLOWED_REPOS`, because the provider's claims do not
+name sites; each request still carries a token for its one repository.
 
 Image `HEALTHCHECK`: run the binary with `-healthcheck` (probes local `/healthz`).
 

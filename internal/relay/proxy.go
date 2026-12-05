@@ -18,7 +18,7 @@ const maxRewriteBody = 1 << 20 // 1 MiB
 
 // proxyAPI is the CMS-facing GitHub API proxy. The CMS points its api_root here
 // and sends `Authorization: token <session-token>`. We validate that session,
-// swap in the shared App installation token (server-side), stamp the commit
+// swap in an App installation token for that one repository (server-side), stamp the commit
 // author with the logged-in editor, and forward to GitHub. The App credential
 // never reaches the browser.
 func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
@@ -38,13 +38,13 @@ func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
 
 	// Path after the /api prefix, e.g. /repos/owner/name/git/commits.
 	upstreamPath := strings.TrimPrefix(r.URL.Path, "/api")
-	if !s.pathAllowed(upstreamPath, editor) {
+	if !s.requestAllowed(r.Method, upstreamPath, editor) {
 		apiError(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
 	// Identity/access surface that a GitHub App installation token cannot produce
-	// but Decap's github backend probes at startup. We present the Authelia editor
+	// but Decap's github backend probes at startup. We present the signed-in editor
 	// -- the SAME identity stampAuthorship writes as the commit author -- so what
 	// the CMS shows and what lands in git history never diverge. See the two
 	// helpers below (writeSyntheticUser / injectRepoPermissions) and README.
@@ -53,7 +53,10 @@ func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := s.ghTokens.get(r.Context())
+	// Every forwarded request names one repository (requestAllowed admits
+	// nothing else), and it carries a token minted for that repository alone.
+	repo, _, _ := splitRepoPath(upstreamPath)
+	token, err := s.ghTokens.get(r.Context(), repo)
 	if err != nil {
 		s.log.Error("installation token mint failed", "err", err)
 		apiError(w, "bad gateway", http.StatusBadGateway)
@@ -129,7 +132,7 @@ func (s *Server) proxyAPI(w http.ResponseWriter, r *http.Request) {
 
 // writeSyntheticUser answers GET /user. An App installation token has no "user"
 // (that endpoint needs a user-to-server token), but Decap's github backend needs
-// a user object for identity and display. We present the Authelia editor -- the
+// a user object for identity and display. We present the signed-in editor -- the
 // same identity stampAuthorship writes as the commit author -- so the CMS shows
 // who is editing and it never diverges from git history.
 func (s *Server) writeSyntheticUser(w http.ResponseWriter, origin string, e Editor) {
@@ -193,43 +196,86 @@ func (s *Server) editorFromRequest(r *http.Request) (Editor, error) {
 	return s.parseSession(tok)
 }
 
-// pathAllowed restricts the proxy to the repos we serve plus the few global
-// read endpoints the CMS needs to bootstrap. Everything else is denied so the
-// injected App token can't be driven beyond the CMS's own surface. GraphQL is
-// not forwarded at all, since a query names its repository in the body.
+// requestAllowed restricts the proxy to the repositories we serve and, within
+// each, to the calls Decap's GitHub backend makes in simple publish mode
+// (decapAllowed). GET /user is answered by the broker itself. Everything else
+// is refused, so the App token cannot be driven beyond the CMS's own surface.
+// GraphQL is not forwarded at all, since a query names its repository in the
+// body.
 //
 // A path with a "." or ".." segment is refused, so that the repository read
 // here is the one GitHub resolves. An editor whose session lists
 // repositories (REPO_ROLES) reaches only those, and only while REPO_ROLES
-// still maps one of them; /user/* is refused for such an editor, because it
-// cannot be tied to one repository.
-func (s *Server) pathAllowed(p string, e Editor) bool {
+// still maps one of them.
+func (s *Server) requestAllowed(method, p string, e Editor) bool {
 	if hasDotSegment(p) {
 		return false
 	}
-	scoped := len(e.Repos) > 0 || len(s.cfg.RepoRoles) > 0
-	switch {
-	case p == "/user" || p == "/rate_limit":
-		return true
-	case strings.HasPrefix(p, "/user/"):
-		return !scoped
-	case strings.HasPrefix(p, "/repos/"):
-		rest := strings.TrimPrefix(p, "/repos/")
-		parts := strings.SplitN(rest, "/", 3)
-		if len(parts) < 2 {
-			return false
-		}
-		repo := parts[0] + "/" + parts[1]
-		if !containsStr(s.cfg.AllowedRepos, repo) {
-			return false
-		}
-		if !scoped {
-			return true
-		}
-		return containsStr(e.Repos, repo) && s.repoMapped(repo)
-	default:
+	if p == "/user" {
+		return method == http.MethodGet
+	}
+	repo, sub, ok := splitRepoPath(p)
+	if !ok || !containsStr(s.cfg.AllowedRepos, repo) || !decapAllowed(method, sub) {
 		return false
 	}
+	scoped := len(e.Repos) > 0 || len(s.cfg.RepoRoles) > 0
+	if !scoped {
+		return true
+	}
+	return containsStr(e.Repos, repo) && s.repoMapped(repo)
+}
+
+// splitRepoPath splits /repos/{owner}/{name}[/{sub}] into "owner/name" and
+// the sub-path, which is empty for the repository itself.
+func splitRepoPath(p string) (repo, sub string, ok bool) {
+	rest, found := strings.CutPrefix(p, "/repos/")
+	if !found {
+		return "", "", false
+	}
+	parts := strings.SplitN(rest, "/", 3)
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	if len(parts) == 3 {
+		sub = parts[2]
+	}
+	return parts[0] + "/" + parts[1], sub, true
+}
+
+// decapAllowed lists the repository calls that Decap's GitHub backend makes
+// with publish_mode: simple, read from packages/decap-cms-backend-github at
+// the decap-cms@3.14.1 tag (API.ts and implementation.tsx), the version the
+// sites pin. The editorial workflow (pulls, labels, compare, statuses, the
+// cms/ branches and the meta/_decap_cms ref), open authoring (forks,
+// merge-upstream, collaborators) and GraphQL are left out: no site turns
+// them on, and a site that does gets a 403 until this list is widened with
+// it. A Decap upgrade must re-read the backend against this list.
+func decapAllowed(method, sub string) bool {
+	switch method {
+	case http.MethodGet:
+		switch {
+		case sub == "": // hasWriteAccess: the repository object
+			return true
+		case strings.HasPrefix(sub, "branches/"): // getDefaultBranch
+			return true
+		case strings.HasPrefix(sub, "git/trees/"): // listFiles, getFileSha
+			return true
+		case strings.HasPrefix(sub, "git/blobs/"): // readFile, media display
+			return true
+		case sub == "commits": // readFileMetadata: ?path=&sha=
+			return true
+		}
+	case http.MethodPost:
+		switch sub {
+		case "git/blobs", "git/trees", "git/commits": // uploadBlob, createTree, createCommit
+			return true
+		}
+	case http.MethodPatch:
+		// patchBranch: move the branch to the new commit. Decap force-moves
+		// only cms/ branches, which belong to the editorial workflow.
+		return strings.HasPrefix(sub, "git/refs/heads/")
+	}
+	return false
 }
 
 // repoMapped reports whether REPO_ROLES still names the repository for some
@@ -293,26 +339,12 @@ func (s *Server) stampAuthorship(raw []byte, e Editor) []byte {
 	return out
 }
 
-// isCommitEndpoint matches the calls that carry commit authorship: the Git Data
-// API create-commit and the Contents API create/update/delete file.
+// isCommitEndpoint matches the one forwarded call that carries commit
+// authorship: the Git Data API's create-commit. (The Contents API also
+// writes commits, but Decap does not call it and requestAllowed refuses it.)
 func isCommitEndpoint(method, p string) bool {
-	if !strings.HasPrefix(p, "/repos/") {
-		return false
-	}
-	rest := strings.TrimPrefix(p, "/repos/")
-	parts := strings.SplitN(rest, "/", 3)
-	if len(parts) < 3 {
-		return false
-	}
-	sub := parts[2]
-	switch {
-	case method == http.MethodPost && sub == "git/commits":
-		return true
-	case (method == http.MethodPut || method == http.MethodDelete) && strings.HasPrefix(sub, "contents/"):
-		return true
-	default:
-		return false
-	}
+	_, sub, ok := splitRepoPath(p)
+	return ok && method == http.MethodPost && sub == "git/commits"
 }
 
 func (s *Server) setCORS(w http.ResponseWriter, origin string) {

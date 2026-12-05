@@ -1,19 +1,22 @@
 // Package relay implements cms-auth: a stateless broker that lets a Git-based
 // CMS (Decap and other Netlify-CMS-protocol editors) commit through a shared
-// GitHub App while editors sign in with an OIDC provider (Authelia) or through an
-// authenticating reverse proxy (gateway mode, gateway.go) — no per-editor
-// GitHub accounts required.
+// GitHub App while editors sign in through an authenticating reverse proxy
+// (gateway mode, the default; gateway.go) or, optionally, an OIDC provider —
+// no per-editor GitHub accounts required.
 //
 // Flow:
 //
-//	GET /auth      -> set a signed state cookie, 302 to the OIDC provider.
-//	GET /callback  -> verify state, exchange the code, read the editor's identity
-//	                  from userinfo, mint a signed SESSION token, and hand it to
-//	                  the CMS popup's opener via postMessage.
+//	GET /auth      -> gateway mode: read the proxy's identity headers, mint a
+//	                  signed SESSION token, and hand it to the CMS popup's opener
+//	                  via postMessage. OIDC mode: set a signed state cookie, 302
+//	                  to the provider.
+//	GET /callback  -> OIDC mode only: verify state, exchange the code, read the
+//	                  editor's identity from userinfo, mint and hand over the
+//	                  session token as above.
 //	/api/*         -> the CMS points its api_root here. Validate the session
-//	                  token, inject the shared App installation token (server-side
-//	                  only), stamp each commit's author with the editor, proxy to
-//	                  GitHub.
+//	                  token, inject an App installation token for the one
+//	                  repository the request names (server-side only), stamp
+//	                  each commit's author with the editor, proxy to GitHub.
 //
 // The GitHub credential is minted and held server-side and never reaches the
 // browser; the token the CMS holds is our session token, meaningful only to this

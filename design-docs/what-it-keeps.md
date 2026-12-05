@@ -2,7 +2,7 @@
 title: What it keeps
 summary: The broker keeps no records; this page lists what it holds in memory, in its settings and in its logs.
 weight: 3
-lastmod: 2026-12-05
+lastmod: 2026-12-06
 ---
 
 The broker is stateless. It has no database, and its container runs with a
@@ -12,7 +12,7 @@ matters, and the broker needs no backup.
 | What | Where it is held | How long |
 |---|---|---|
 | The App's private key, the broker's signing key and the secret shared with Caddy | The server's encrypted settings, read at start | Until the owner changes them |
-| The current GitHub installation token | The broker's memory | About an hour, then a new one is issued |
+| A GitHub installation token for each site's repository | The broker's memory | About an hour, then a new one is issued |
 | A count of recent sign-in attempts from each address | The broker's memory | Up to about a quarter of an hour after the last attempt; the broker allows thirty a minute from one address |
 | Each editor's session token | The editor's browser, not the broker | Four hours on the data lab's servers |
 | A line for each sign-in, naming the editor, and for each refusal, giving the reason | The container's log | As long as the server keeps container logs |

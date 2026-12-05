@@ -1,7 +1,8 @@
 // cms-auth: a small, stateless broker that lets a Git-based CMS (Decap and
 // other Netlify-CMS-protocol editors) commit through a shared GitHub App while
-// editors authenticate against an OIDC provider. One instance serves any number
-// of CMS sites. See README.md.
+// editors sign in through an authenticating reverse proxy (gateway mode, the
+// default) or, optionally, an OIDC provider. One instance serves any number of
+// CMS sites. See README.md.
 package main
 
 import (
