@@ -2,8 +2,10 @@
 
 A tiny, stateless **auth broker for a Git-based CMS** (Decap CMS and other
 Netlify-CMS-protocol editors). It lets editors who have **no GitHub account**
-sign in with your **OIDC provider** (Authelia), or through an **authenticating
-reverse proxy** (gateway mode), and commit through a **single shared GitHub App** — with each commit **authored as the signed-in editor**.
+sign in through an **authenticating reverse proxy** (gateway mode) and commit
+through a **single shared GitHub App**, with each commit **authored as the
+signed-in editor**. Gateway mode is the one the servers run. Signing in with
+an **OIDC provider** such as Authelia is still supported as the alternative.
 
 The GitHub App credential is minted and held **server-side** and never reaches
 the browser.
@@ -16,11 +18,14 @@ your editors don't (and won't) have GitHub accounts, that model doesn't work.
 
 `cms-auth` replaces it with:
 
-1. **OIDC login.** The CMS opens a popup at `/auth`; the broker runs an OIDC
-   authorization-code flow against your provider and reads the editor's identity
-   (email + name) from `userinfo`. Optionally it requires a group claim
-   (`OIDC_EDITOR_GROUP`) so only editors get in. It hands the CMS a signed,
-   short-lived **session token** — not a GitHub credential.
+1. **Sign-in.** The CMS opens a popup at `/auth`. In gateway mode, the
+   reverse proxy has already signed the editor in, and the broker reads the
+   editor's email address and roles from the headers the proxy sets (see
+   "Gateway mode"). In OIDC mode, the broker instead runs an OIDC
+   authorization-code flow against your provider, reads the editor's email
+   address and name from `userinfo`, and can require a group claim
+   (`OIDC_EDITOR_GROUP`). Either way, the broker hands the CMS a signed,
+   short-lived **session token**, not a GitHub credential.
 2. **A commit proxy.** The CMS points its `api_root` at `/api`. The broker
    validates the session token, injects a **GitHub App installation token**
    (scoped to the allow-listed repos, `contents:write`, ~1 h, cached), rewrites
@@ -33,9 +38,9 @@ produce natively (the same shape the `aws-cognito-github-proxy` backend relies o
 
 | Call | What the proxy does | Why |
 | --- | --- | --- |
-| `GET /user` | **synthesized** from the Authelia editor (not proxied) | installation tokens have no user; keeps the CMS's displayed identity == the stamped commit author |
-| `GET /repos/{owner}/{repo}` | forwarded, then `permissions.push=true` **injected** | `hasWriteAccess()` reads `permissions.push`, absent from an installation-token response; the App holds `contents:write`, so it's true |
-| `POST .../git/commits`, `PUT/DELETE .../contents/*` | commit **author** set to the editor, committer to the bot | the "who edited" record, sourced from the Authelia login |
+| `GET /user` | **synthesised** from the signed-in editor (not proxied) | installation tokens have no user; keeps the CMS's displayed identity == the stamped commit author |
+| `GET /repos/{owner}/{repo}` | forwarded, then a `permissions` block **injected** with `admin`, `maintain`, `push`, `triage` and `pull` all set to true | `hasWriteAccess()` reads `permissions.push`, absent from an installation-token response; the block only answers the CMS's check and does not widen the token, which stays limited to `contents:write` on `ALLOWED_REPOS` |
+| `POST .../git/commits`, `PUT/DELETE .../contents/*` | commit **author** set to the editor, committer to the bot | the "who edited" record, sourced from the sign-in |
 
 Everything else is proxied unchanged. This surface is version-coupled to the
 `github` backend, so the CMS bundle is pinned and these three behaviours are
@@ -49,7 +54,7 @@ config here and is added to `ALLOWED_ORIGINS` and `ALLOWED_REPOS`.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /auth` | set state cookie, 302 to the OIDC provider |
+| `GET /auth` | gateway mode: read the proxy's identity headers, mint session, postMessage handshake. OIDC mode: set state cookie, 302 to the OIDC provider |
 | `GET /callback` | verify state, exchange code, read userinfo, mint session, postMessage handshake (OIDC mode only) |
 | `/api/*` | validate session, inject App token, stamp author, proxy to GitHub |
 | `GET /healthz` | liveness (`200 ok`) |
@@ -61,7 +66,7 @@ config here and is added to `ALLOWED_ORIGINS` and `ALLOWED_REPOS`.
 | `BASE_URL` | ✅ | | public origin of this broker, e.g. `https://cms-auth.example.org`. Redirect URI is `${BASE_URL}/callback`. |
 | `ALLOWED_ORIGINS` | ✅ | | comma-separated CMS admin origins (postMessage target **and** CORS allow-list) |
 | `ALLOWED_REPOS` | ✅ | | comma-separated `owner/name` the proxy may touch; the installation token is scoped to exactly these |
-| `AUTH_MODE` | | `oidc` | `oidc` runs the OIDC flow below; `gateway` trusts an authenticating reverse proxy (see "Gateway mode") |
+| `AUTH_MODE` | | `oidc` | `gateway` trusts an authenticating reverse proxy (see "Gateway mode"), and the servers set it; `oidc`, the default, runs the OIDC flow |
 | `GATEWAY_SECRET` | gateway | | 32+ characters; the proxy injects it as `X-Gateway-Secret`, and the identity headers are ignored without it |
 | `EDITOR_GROUP` | gateway* | | the group `Remote-Groups` must contain (`*` optional when `TRUST_REMOTE_ROLES` is on) |
 | `TRUST_REMOTE_ROLES` | | `false` | admit the editor by the gateway's `Remote-Roles` (see "Gateway mode") |
@@ -74,8 +79,9 @@ config here and is added to `ALLOWED_ORIGINS` and `ALLOWED_REPOS`.
 | `OIDC_SCOPES` | | `openid profile email groups` | requested scopes |
 | `GITHUB_APP_ID` | ✅ | | the shared GitHub App's id |
 | `GITHUB_APP_INSTALLATION_ID` | ✅ | | the App's installation id on your repo(s) |
-| `GITHUB_APP_PRIVATE_KEY_FILE` | ✅* | | path to the App private key PEM (preferred; mount as a file) |
-| `GITHUB_APP_PRIVATE_KEY` | ✅* | | inline PEM alternative (`*` provide exactly one of file/inline) |
+| `GITHUB_APP_PRIVATE_KEY_B64` | ✅* | | the App private key PEM, base64-encoded onto one line; the servers use this one, because it travels in the app's `.env` whatever uid the container runs as |
+| `GITHUB_APP_PRIVATE_KEY_FILE` | ✅* | | path to the App private key PEM, mounted as a file |
+| `GITHUB_APP_PRIVATE_KEY` | ✅* | | the PEM inline, on several lines (`*` provide exactly one of the three key settings) |
 | `COMMITTER_NAME` | | `CMS Bot` | committer name stamped on commits |
 | `COMMITTER_EMAIL` | ✅ | | committer email (e.g. the App bot's noreply address) |
 | `SESSION_SECRET` | | random | HMAC key for the state cookie + session tokens; **set it** to survive restarts / run replicas |
@@ -166,7 +172,7 @@ backend:
   name: github
   repo: your-org/your-hugo-site
   branch: main
-  base_url: https://cms-auth.example.org   # this broker (OIDC login popup)
+  base_url: https://cms-auth.example.org   # this broker (sign-in popup)
   api_root: https://cms-auth.example.org/api  # this broker (commit proxy)
 ```
 
@@ -187,14 +193,17 @@ docker run --rm -p 8080:8080 \
   -e BASE_URL=https://cms-auth.example.org \
   -e ALLOWED_ORIGINS=https://handbook.example.org \
   -e ALLOWED_REPOS=your-org/your-hugo-site \
-  -e OIDC_ISSUER=https://sso.example.org \
-  -e OIDC_CLIENT_ID=cms-auth -e OIDC_CLIENT_SECRET=… \
-  -e OIDC_EDITOR_GROUP=cms-editors \
+  -e AUTH_MODE=gateway -e GATEWAY_SECRET=… \
+  -e TRUST_REMOTE_ROLES=true -e EDITOR_ROLE=editor \
   -e GITHUB_APP_ID=… -e GITHUB_APP_INSTALLATION_ID=… \
-  -e GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/app.pem \
+  -e GITHUB_APP_PRIVATE_KEY_B64=… \
   -e COMMITTER_EMAIL=bot@example.org \
   ghcr.io/uppertoe/cms-auth:latest
 ```
+
+For OIDC mode, leave out the gateway settings and set `OIDC_ISSUER`,
+`OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and, if only one group may edit,
+`OIDC_EDITOR_GROUP`.
 
 Image `HEALTHCHECK`: run the binary with `-healthcheck` (probes local `/healthz`).
 
