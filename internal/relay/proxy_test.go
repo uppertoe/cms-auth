@@ -59,15 +59,15 @@ func stubGitHub(t *testing.T, gotCommit *capturedCommit, mintCount *int) *httpte
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"login": "bot"})
 	})
-	mux.HandleFunc("/repos/anaes-data-lab/rch-handbooks-hugo", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/repos/example-org/handbooks-hugo", func(w http.ResponseWriter, r *http.Request) {
 		// An installation-token repo response OMITS the per-user permissions block.
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"full_name":      "anaes-data-lab/rch-handbooks-hugo",
-			"owner":          map[string]string{"login": "anaes-data-lab"},
+			"full_name":      "example-org/handbooks-hugo",
+			"owner":          map[string]string{"login": "example-org"},
 			"default_branch": "main",
 		})
 	})
-	mux.HandleFunc("/repos/anaes-data-lab/rch-handbooks-hugo/git/commits", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/repos/example-org/handbooks-hugo/git/commits", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer ghs_installation" {
 			t.Errorf("commit not carrying installation token")
 		}
@@ -136,7 +136,7 @@ func TestProxyCORSPreflight(t *testing.T) {
 	defer gh.Close()
 	s := proxyServer(t, gh)
 
-	req := httptest.NewRequest(http.MethodOptions, "/api/repos/anaes-data-lab/rch-handbooks-hugo/contents/x.md", nil)
+	req := httptest.NewRequest(http.MethodOptions, "/api/repos/example-org/handbooks-hugo/contents/x.md", nil)
 	req.Header.Set("Origin", "https://handbook.example.org")
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -195,7 +195,7 @@ func TestProxyRepoRootInjectsPushPermission(t *testing.T) {
 	defer gh.Close()
 	s := proxyServer(t, gh)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/repos/anaes-data-lab/rch-handbooks-hugo", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/repos/example-org/handbooks-hugo", nil)
 	req.Header.Set("Authorization", "token "+session(t, s, "jane@example.org", "Jane"))
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -215,7 +215,7 @@ func TestProxyRepoRootInjectsPushPermission(t *testing.T) {
 	if !repo.Permissions["push"] {
 		t.Errorf("permissions.push not injected: %+v", repo.Permissions)
 	}
-	if repo.Owner.Login != "anaes-data-lab" {
+	if repo.Owner.Login != "example-org" {
 		t.Errorf("owner not preserved through injection: %q", repo.Owner.Login)
 	}
 }
@@ -230,7 +230,7 @@ func TestProxyStampsEditorAsAuthor(t *testing.T) {
 
 	commitBody := `{"message":"Edit page","tree":"treesha","parents":["p1"]}`
 	req := httptest.NewRequest(http.MethodPost,
-		"/api/repos/anaes-data-lab/rch-handbooks-hugo/git/commits", strings.NewReader(commitBody))
+		"/api/repos/example-org/handbooks-hugo/git/commits", strings.NewReader(commitBody))
 	req.Header.Set("Authorization", "token "+session(t, s, "jane@example.org", "Jane Doe"))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -242,7 +242,7 @@ func TestProxyStampsEditorAsAuthor(t *testing.T) {
 	if got.Author["email"] != "jane@example.org" || got.Author["name"] != "Jane Doe" {
 		t.Errorf("author = %+v, want the editor", got.Author)
 	}
-	if got.Committer["email"] != "bot@example.org" || got.Committer["name"] != "RCH Handbook Bot" {
+	if got.Committer["email"] != "bot@example.org" || got.Committer["name"] != "Example Handbook Bot" {
 		t.Errorf("committer = %+v, want the bot", got.Committer)
 	}
 	if got.Message != "Edit page" {
@@ -259,7 +259,7 @@ func TestInstallationTokenCached(t *testing.T) {
 	tok := "token " + session(t, s, "jane@example.org", "Jane")
 	for i := 0; i < 3; i++ {
 		// a genuinely proxied endpoint (/user is synthesized, mints no token)
-		req := httptest.NewRequest(http.MethodGet, "/api/repos/anaes-data-lab/rch-handbooks-hugo", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/repos/example-org/handbooks-hugo", nil)
 		req.Header.Set("Authorization", tok)
 		s.Handler().ServeHTTP(httptest.NewRecorder(), req)
 	}
