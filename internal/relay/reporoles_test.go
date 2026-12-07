@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	repoHandbook = "anaes-data-lab/rch-handbooks-hugo"
-	repoRegional = "anaes-data-lab/rch-regional-hugo"
-	repoHome     = "anaes-data-lab/rch-dash-hugo"
+	repoHandbook = "example-org/handbooks-hugo"
+	repoRegional = "example-org/regional-hugo"
+	repoHome     = "example-org/dash-hugo"
 )
 
 // repoRolesConfig is a gateway broker serving three sites, each with its
@@ -219,11 +219,11 @@ func TestRepoRolesScopedPaths(t *testing.T) {
 		"/graphql":    http.StatusForbidden,
 		// Encoded dot segments decode to "..", which the proxy refuses; the
 		// router itself redirects literal ones to the clean path.
-		"/repos/" + repoHandbook + "/contents/%2E%2E/%2E%2E/rch-regional-hugo/contents/x.md": http.StatusForbidden,
-		"/repos/" + repoHandbook + "/contents/%2e/x.md":                                      http.StatusForbidden,
-		"/repos/" + repoHandbook + "/contents/../../rch-regional-hugo/contents/x.md":         http.StatusTemporaryRedirect,
+		"/repos/" + repoHandbook + "/contents/%2E%2E/%2E%2E/regional-hugo/contents/x.md": http.StatusForbidden,
+		"/repos/" + repoHandbook + "/contents/%2e/x.md":                                  http.StatusForbidden,
+		"/repos/" + repoHandbook + "/contents/../../regional-hugo/contents/x.md":         http.StatusTemporaryRedirect,
 		// GitHub matches names without regard to case; the proxy does not.
-		"/repos/Anaes-Data-Lab/rch-handbooks-hugo": http.StatusForbidden,
+		"/repos/Example-Org/handbooks-hugo": http.StatusForbidden,
 	} {
 		if code := apiStatus(t, s, tok, path); code != want {
 			t.Errorf("%s: status = %d, want %d", path, code, want)

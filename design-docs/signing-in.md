@@ -52,7 +52,7 @@ token instead.
 
 ## Who may edit which site
 
-Each site has its own editing role in the gateway's CMS app. On the RCH
+Each site has its own editing role in the gateway's CMS app. On one department's
 server, for example, the roles are Handbook editor, Home page editor and
 Regional editor. An administrator gives a person the role for the site they
 edit on the CMS app's page in the gateway, as
