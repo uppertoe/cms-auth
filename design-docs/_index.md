@@ -8,7 +8,8 @@ weight: 8
 lastmod: 2026-12-05
 ---
 
-Each static site that allows editing in the browser has a content editor at
+The broker is a shared service of Backbar, and any Backbar instance may run
+it. Each static site that allows editing in the browser has a content editor at
 `/admin`. The editor is Decap CMS, which normally expects every person to have
 their own GitHub account and to commit from the browser with it. Most
 editors have no GitHub account and will not have one. The broker, `cms-auth`, takes the place of those

@@ -1,5 +1,9 @@
 # cms-auth
 
+cms-auth is a shared service of Backbar, a platform that lets small organisations run small, secure and inexpensive apps built largely with AI help. Any
+Backbar instance may run it, and it holds no instance's content.
+[How it fits together](https://github.com/uppertoe/vps-base-template/blob/main/design-docs/how-it-fits-together.md) describes the whole platform.
+
 A tiny, stateless **auth broker for a Git-based CMS** (Decap CMS and other
 Netlify-CMS-protocol editors). It lets editors who have **no GitHub account**
 sign in through an **authenticating reverse proxy** (gateway mode) and commit
